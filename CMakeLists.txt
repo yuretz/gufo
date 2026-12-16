@@ -154,7 +154,7 @@ option(ENGINE_ENABLE_HIP "Build the RDNA 3.5 HIP backend" ON)
 option(GUFO_CCACHE_HIP "Compile HIP sources through ccache too (Linux; Windows always does)" OFF)
 include(cmake/GufoExtensionDiscovery.cmake)
 gufo_discover_extensions()
-set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING
+set(CMAKE_HIP_ARCHITECTURES gfx1150 CACHE STRING
   "HIP architectures: gfx1151 (Strix Halo), gfx1150 (Strix Point), or both")
 if (ENGINE_ENABLE_HIP)
   set(gufo_hip_architectures_ok TRUE)
