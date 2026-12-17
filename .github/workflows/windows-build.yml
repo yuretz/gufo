@@ -66,8 +66,8 @@ jobs:
       # TheRock 10.1.0, the ROCm release the Linux build uses. The job
       # restores it from the Actions cache and downloads AMD's archive only on
       # a miss.
-      SDK_TARBALL: therock-dist-windows-gfx1151-10.1.0.tar.gz
-      SDK_URL: https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx1151-10.1.0.tar.gz
+      SDK_TARBALL: therock-dist-windows-gfx1150-10.1.0.tar.gz
+      SDK_URL: https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx1150-10.1.0.tar.gz
       SDK_SHA256: 42698635d66eee273fd0ef580b68494aa2363a4fa6cf733db7806438863a8136
       # Forward slashes: CMake reads backslashes in -D values as escapes.
       SDK_ROOT: C:/TheRock/build
