@@ -68,7 +68,7 @@ jobs:
       # a miss.
       SDK_TARBALL: therock-dist-windows-gfx1150-10.1.0.tar.gz
       SDK_URL: https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx1150-10.1.0.tar.gz
-      SDK_SHA256: 42698635d66eee273fd0ef580b68494aa2363a4fa6cf733db7806438863a8136
+      SDK_SHA256: b58d79a319b1267940c8b6397b3d6d714698ed8c74e1f61175ae247a3c2abbc8
       # Forward slashes: CMake reads backslashes in -D values as escapes.
       SDK_ROOT: C:/TheRock/build
       # Xilinx's Windows XRT SDK: headers and import library for the NPU
