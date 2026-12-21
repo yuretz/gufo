@@ -515,7 +515,7 @@ jobs:
             -DOpenMP_CXX_LIB_NAMES=libomp "-DOpenMP_libomp_LIBRARY=$PWD/build/openmp/runtime/src/libomp.lib" `
             "-DOpenMP_CXX_INCLUDE_DIR=$PWD/build/openmp/runtime/src" "-DXRT_DIR=$env:XRT_DIR" `
             "-DGUFO_IRON_PYTHON=$env:IRON_ROOT/Scripts/python.exe" -DGUFO_NPU_DESIGNS_REQUIRED=ON `
-            "-DGUFO_NPU_CACHE_HOME=$env:RUNNER_TEMP/npu-cache" @identity
+            "-DGUFO_NPU_CACHE_HOME=$env:RUNNER_TEMP/npu-cache" -DCMAKE_HIP_ARCHITECTURES=gfx1150 @identity
           if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
           if ($env:GUFO_LOOM_RUNTIME_CACHED -and -not (Select-String -Quiet -SimpleMatch 'GUFO_LOOM_PC_FOUND:INTERNAL=1' build/windows-release/CMakeCache.txt)) {
             throw 'configure did not take the cached Loom runtime'
