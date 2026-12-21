@@ -104,8 +104,15 @@ enum class MediaJobResult : std::uint8_t {
   kQueueFull,
   kNotFound,
   kNotReady,
+  kExists,
   kStageFailed,
   kIoError,
+};
+
+/// Jobs waiting in the queue and the one running, if any.
+struct MediaJobCounts {
+  std::uint64_t queued{0};
+  std::uint64_t running{0};
 };
 
 struct MediaJobFile {
@@ -123,16 +130,21 @@ public:
 
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] const std::string& initialization_error() const noexcept;
+  /// Read without the store's lock, so health polls never wait on an expiry
+  /// sweep (#2291). A deleted job counts as running until its work returns.
+  [[nodiscard]] MediaJobCounts counts() const noexcept;
 
   struct Created {
     MediaJobResult result{MediaJobResult::kIoError};
     std::optional<MediaJobSnapshot> job;
     std::string error;
   };
-  /// IDs are `<prefix>_<24 hex digits>`.
+  /// IDs are `<prefix>_<24 hex digits>`; `suffix` chooses the digits, random
+  /// when empty. kExists when the store still holds that ID.
   [[nodiscard]] Created Create(std::string_view prefix, std::string kind,
                                std::string model, json::Value metadata,
-                               const MediaStage& stage, MediaWork work);
+                               const MediaStage& stage, MediaWork work,
+                               std::string suffix = {});
   [[nodiscard]] std::optional<MediaJobSnapshot> Get(std::string_view id);
   /// A completed job's published file.
   [[nodiscard]] MediaJobResult File(std::string_view id, std::string_view name,

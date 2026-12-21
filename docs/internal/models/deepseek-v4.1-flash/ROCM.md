@@ -156,7 +156,8 @@ split tensor, routed experts included, resident. The serving options and the
 pair's lifecycle are in the [server reference](../../server.md#tp2-across-two-hosts);
 this section covers the DeepSeek side and the link it was measured on.
 
-**Link.** Two USB4 cables join the hosts; the USB4 RDMA driver exposes them as
+**Link.** Two USB4 cables join the hosts; the USB4 RDMA driver
+([gufo-org/donnerkeule](https://github.com/gufo-org/donnerkeule)) exposes them as
 RoCE v2 devices (`gufo diagnose --section rdma` lists them), and the pair uses
 one device with GID index 1. The driver stripes its rails over both cables, so
 a second device adds no bandwidth ([EXPERIMENTS.md](EXPERIMENTS.md#tp2-pair)).
@@ -164,9 +165,18 @@ The driver keeps a queue pair's receive credit only while its sends keep one
 length, so every message up to 32 KiB is sent at 32 KiB, and within one model
 call every message up to 1 MiB at the longest such length the call has sent
 (`ScopeLengths` in `src/runtime/distributed/tp_exchange_protocol.hpp`).
-The pairing and control connections run over TCP on another network. Measured
+The ranks pair over TCP on another network, then send their control and
+cache-notice frames over an RDMA queue pair on the same device
+(`--tp-transport rdma`, the default when the ranks find an RDMA device pair
+while they pair). Measured
 with `distributed_tp_exchange_bench`: a 10 KiB exchange takes 21 µs at p50,
-and bulk copies reach 6.8 GB/s per direction device to device.
+and bulk copies reach 6.8-8.0 GB/s per direction device to device. The
+driver's tuning parameters stay at their defaults (`dmabuf_poll_us` 0,
+`dmabuf_status_retry_us` 100, `dmabuf_busy_retry_us` 1000); no other value
+changed decode by more than 1%. When the communicator opens its device it
+moves the rank's process off the CPUs that take the verbs devices'
+interrupts and their SMT siblings (`platform::rdma::InterruptCpus`), so no
+Gufo thread delays the driver's completion work.
 
 **Rank roles.** Rank 0 serves HTTP, runs the scheduler and the prompt cache,
 and sends each model call to rank 1, which runs it on its own rows. Both ranks
@@ -179,26 +189,54 @@ head 64,768 and 64,512 of the vocabulary. The rest (embeddings, `q_a`, KV,
 router, HC mix, Engram) is replicated. After each split product the ranks
 exchange their column blocks (`GatherColumns`), so both hold the full result
 with the same arithmetic as one host. A decode layer has four exchanges (oa,
-attention output, shared and routed mid in one region, sd): 161 per token at
-about 53 µs each, about 8.5 ms of a 41 ms token. Prefill runs 8,192-row
-passes and overlaps each gather with the other half of its rows.
+attention output, shared and routed mid in one region, sd): 161 per token, about
+5 ms of a 38 ms token (an exchange-free build decodes 30-31 tok/s). Prefill runs 8,192-row passes (the RAM cache's grid
+checkpoints keep to their ends and halves) and overlaps each gather with the
+other half of its rows; the routed mid gather goes in parts of the
+expert-sorted rows, each part's gate/up and down running beside the other
+parts' transfers.
 
 **Memory per rank.** Each rank uploads about 93 GiB at load (43 s from a warm
 page cache) and has about 106-108 GiB of device memory in use after loading.
 With the 8,192-row passes, rank 1 keeps about 10 GiB of host memory free and
-rank 0 about 19 GiB; the Engram table stays on disk on both. The pair runs
-with `--cache-ram-bytes 4294967296`: rank 1 holds half of each of rank 0's
-checkpoints, and rank 0's automatic prompt cache (13 GB) exceeds what rank 1
-can hold, which refuses the pair at startup.
+rank 0 about 19 GiB; the Engram table stays on disk on both. Rank 1 holds
+half of each of rank 0's checkpoints, so it sends rank 0 its cache ceiling
+once its sessions exist, and rank 0's automatic prompt cache stays within it:
+on December 19, 2026 rank 0's own automatic size of 10.85 GB became rank 1's
+4.98 GB.
 
 **Drafter.** With `--speculative dspark` the ranks exchange their free memory
 at load, and the drafter (4.72 GiB resident, plus a copy of the full head for
 its rerank) loads on the rank with more, logging `tp_drafter_placement`. That
-rank drafts each block and sends it over the link; both verify the same rows,
-in greedy blocks only (the other rank has no proposal distributions for
-sampled drafts). The drafter pass, 4.9-5.8 ms per cycle, is the only work
-the other rank waits for. Verification takes the rest: 51.9 ms with one
-draft and 79.2 ms with five, against 39.5 ms for a plain step.
+rank drafts each block and sends it over the link; both verify the same rows.
+A sampled block is accepted on the drafting rank alone, which sends the other
+rank the outcome (32 bytes, one more transfer per sampled cycle that drafts),
+so the pair gives one host's tokens ([exactness](QUALITY.md#tp2-exactness)).
+The drafter pass, 4.9-5.8 ms per cycle, is the only work the other rank waits
+for. Verification takes the rest: 51.9 ms with one draft and 79.2 ms with
+five, against 39.5 ms for a plain step. With the drafter on rank 0 (the
+rank with more free memory on this pair), rank 0's automatic 8.05 GB became
+rank 1's 5.46-5.71 GB. When rank 1 holds the drafter it keeps about 4 GiB of
+host memory free and backs at most 3 GB of prompt cache, which rank 0 then
+takes as its limit.
+
+**Sampled DSpark speed.** December 16, 2026, drafter on rank 0, the request
+set of the [exactness](QUALITY.md#tp2-exactness) runs, tokens over decode
+time per group. "Greedy blocks" is `main` with the runner's position fix only
+(unfixed `main` fails every sampled DSpark request); exact is this branch.
+
+| Group | Greedy blocks | Exact | Accepted drafts per round |
+| --- | ---: | ---: | --- |
+| 9 sampled, 300 tokens | 39.17 / 35.58 tok/s | 39.83 / 39.11 / 40.11 tok/s | 1.76-1.86 → 2.14 |
+| 2 long sampled, 200 tokens | 30.34 / 30.87 tok/s | 30.19 / 30.00 / 30.55 tok/s | 1.11 → 1.44 |
+| 4 greedy, 300 tokens | 39.64 / 39.76 tok/s | 39.62 / 40.17 / 40.12 tok/s | 1.78-1.79 → 1.80-1.83 |
+
+Exact sampled blocks are wider (3.47 drafts per round against 2.53-2.69),
+since sampled cycles keep one host's confidence cut instead of the learned
+width policy, so more accepted drafts buy 1.7-12.7% in tok/s. One more
+greedy-blocks run was dropped: after a transient slowdown in its second
+request (12.6 tok/s), the learned policy stopped drafting for the rest of the
+run, a separate issue of that policy.
 
 **Known failure.** On December 16, 2026 the link failed mid-prefill with
 `Work Request Flushed Error (status 5)`; both ranks exited. Afterwards every

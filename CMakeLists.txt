@@ -253,34 +253,45 @@ if (ENGINE_ENABLE_HIP)
   find_path(ROCPRIM_INCLUDE_DIR rocprim/rocprim.hpp REQUIRED)
   find_path(ROCWMMA_INCLUDE_DIR rocwmma/rocwmma.hpp REQUIRED)
   message(STATUS "gufo: HIP target ${CMAKE_HIP_ARCHITECTURES}")
+  # Store each offload bundle zstd-compressed; the HIP runtime inflates a
+  # code object when it loads it. Not every HIP compiler compresses by
+  # default (the /opt/rocm and Windows SDK clang do not).
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}--offload-compress>")
+  # DWARF in GPU code objects serves rocgdb and source-level GPU profiles,
+  # and is most of the device code. Shipped builds (the release presets and
+  # the Nix package) turn it off; development builds keep it. It is appended
+  # to the compile rule, after the per-source options, some of which ask for
+  # line tables. Host debug information is unchanged.
+  option(GUFO_DEVICE_DEBUG_INFO "Keep debug information in GPU code objects" ON)
+  if (NOT GUFO_DEVICE_DEBUG_INFO)
+    string(APPEND CMAKE_HIP_COMPILE_OBJECT
+      " ${GUFO_CLANG_OPTION}-Xarch_device ${GUFO_CLANG_OPTION}-g0")
+  endif()
   if (WIN32)
     # The AMD driver installs an older amdhip64 into System32 that shadows
     # the TheRock runtime on the DLL search path; executables must carry the
     # matching runtime beside them (the exe directory precedes System32).
     # ROCM_PATH comes from cmake/toolchains/windows-therock.cmake (HIP_PATH).
-    file(GLOB GUFO_HIP_RUNTIME_DLLS "${ROCM_PATH}/bin/*.dll")
-    if (NOT GUFO_HIP_RUNTIME_DLLS)
-      message(FATAL_ERROR "No HIP runtime DLLs under ROCM_PATH=${ROCM_PATH}/bin")
+    if (NOT EXISTS "${ROCM_PATH}/bin/amdhip64_7.dll")
+      message(FATAL_ERROR "No HIP runtime under ROCM_PATH=${ROCM_PATH}/bin")
     endif()
-    message(STATUS "gufo: staging ${GUFO_HIP_RUNTIME_DLLS}")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
   endif()
 endif()
 
+# Copies the HIP runtime DLLs the target imports, with what those open
+# themselves (tools/ci/vendor-runtime-loads.json: comgr, the rocBLAS and
+# hipBLASLt kernel directories), beside it. Computed from the import tables
+# by tools/windows/stage_bundle.py, as the Windows packages are.
 function(gufo_stage_hip_runtime target)
-  if (ENGINE_ENABLE_HIP AND WIN32 AND GUFO_HIP_RUNTIME_DLLS)
+  if (ENGINE_ENABLE_HIP AND WIN32)
     add_custom_command(TARGET ${target} POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-              ${GUFO_HIP_RUNTIME_DLLS} $<TARGET_FILE_DIR:${target}>)
-    # rocBLAS/hipBLASLt resolve their Tensile kernel libraries relative to
-    # their own DLL location, so the data directories ship beside the exe.
-    foreach(data_dir rocblas hipblaslt)
-      if (EXISTS "${ROCM_PATH}/bin/${data_dir}")
-        add_custom_command(TARGET ${target} POST_BUILD
-          COMMAND ${CMAKE_COMMAND} -E copy_directory
-                  "${ROCM_PATH}/bin/${data_dir}"
-                  "$<TARGET_FILE_DIR:${target}>/${data_dir}")
-      endif()
-    endforeach()
+      COMMAND "${Python3_EXECUTABLE}" -I
+              "${PROJECT_SOURCE_DIR}/tools/windows/stage_bundle.py" --build-tree
+              --root "$<TARGET_FILE:${target}>" --search "${ROCM_PATH}/bin"
+              --output "$<TARGET_FILE_DIR:${target}>"
+      VERBATIM)
   endif()
 endfunction()
 
@@ -303,6 +314,54 @@ endif()
 if (GUFO_ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address,undefined)
+endif()
+
+# Build-tree and binary size on Linux. Compilers and linkers write their
+# debug sections compressed: zlib, which every gdb, perf, rocgdb and binutils
+# reads (the Nix binutils cannot read zstd; zstd would save about 1%).
+# Only host code: device DWARF stays plain for the GPU debugger, and the
+# offload bundle around it is compressed already. Static libraries are thin
+# archives that reference their objects instead of copying them; none is
+# installed. Each function and object gets its own section, so the linker
+# drops the unreferenced ones, and lld folds identical functions whose
+# address is never taken (--icf=safe).
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckCompilerFlag)
+  include(CheckLinkerFlag)
+  get_property(gufo_languages GLOBAL PROPERTY ENABLED_LANGUAGES)
+  foreach(lang IN ITEMS C CXX HIP)
+    if (NOT lang IN_LIST gufo_languages)
+      continue()
+    endif()
+    set(CMAKE_${lang}_ARCHIVE_CREATE "<CMAKE_AR> qcT <TARGET> <LINK_FLAGS> <OBJECTS>")
+    set(CMAKE_${lang}_ARCHIVE_APPEND "<CMAKE_AR> qT <TARGET> <LINK_FLAGS> <OBJECTS>")
+    if (lang STREQUAL "HIP")
+      set(gufo_host_only -Xarch_host)
+    else()
+      set(gufo_host_only "")
+    endif()
+    set(gufo_size_options
+      ${gufo_host_only} -ffunction-sections ${gufo_host_only} -fdata-sections)
+    check_compiler_flag(${lang} -gz=zlib GUFO_${lang}_GZ_ZLIB)
+    if (GUFO_${lang}_GZ_ZLIB)
+      list(APPEND gufo_size_options ${gufo_host_only} -gz=zlib)
+    endif()
+    add_compile_options("$<$<COMPILE_LANGUAGE:${lang}>:${gufo_size_options}>")
+    check_linker_flag(${lang} "LINKER:--compress-debug-sections=zlib" GUFO_${lang}_LINK_ZLIB)
+    if (GUFO_${lang}_LINK_ZLIB)
+      add_link_options("$<$<LINK_LANGUAGE:${lang}>:LINKER:--compress-debug-sections=zlib>")
+    endif()
+    add_link_options("$<$<LINK_LANGUAGE:${lang}>:LINKER:--gc-sections>")
+    check_linker_flag(${lang} "LINKER:--icf=safe" GUFO_${lang}_LINK_ICF)
+    if (GUFO_${lang}_LINK_ICF)
+      add_link_options("$<$<LINK_LANGUAGE:${lang}>:LINKER:--icf=safe>")
+    endif()
+  endforeach()
+elseif (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+        AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  # /DEBUG (RelWithDebInfo) turns lld-link's /OPT:REF and /OPT:ICF off;
+  # restore them, folding only functions whose address is never taken.
+  add_link_options("$<$<NOT:$<CONFIG:Debug>>:LINKER:/OPT:REF,/OPT:SAFEICF>")
 endif()
 
 if (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -402,7 +461,9 @@ if (ENGINE_ENABLE_HIP)
   # Experimental: streams mixture-of-experts weights from files into a bounded
   # device cache for extensions (include/gufo/ext/experimental/expert_stream.hpp).
   add_library(gufo_expert_stream_hip STATIC
-    src/runtime/hip/expert_stream/store.cpp)
+    src/runtime/hip/expert_stream/file_reads.cpp
+    src/runtime/hip/expert_stream/store.cpp
+    src/runtime/hip/expert_stream/store_setup.cpp)
   target_compile_definitions(gufo_expert_stream_hip PRIVATE _GNU_SOURCE
     ENGINE_ENABLE_HIP=1)
   target_link_libraries(gufo_expert_stream_hip PUBLIC gufo_hip_host
@@ -423,6 +484,13 @@ if (BUILD_TESTING)
     target_compile_options(gufo_json PRIVATE /UNDEBUG)
   endif()
 endif()
+
+# DecodeGzip (src/formats/gzip/cpp/gzip.hpp), one gzip member decoded by the
+# Rust decoder: the compressed NPU instruction streams.
+add_library(gufo_gzip STATIC src/formats/gzip/cpp/gzip.cpp)
+target_include_directories(gufo_gzip PUBLIC ${PROJECT_SOURCE_DIR})
+target_compile_features(gufo_gzip PUBLIC cxx_std_20)
+target_link_libraries(gufo_gzip PRIVATE gufo_rust)
 
 # safetensors::Parse (src/formats/safetensors/cpp/safetensors.hpp), which checks headers with the
 # Rust reader. The extension host keeps and exports it. The Rust header stays
@@ -482,11 +550,15 @@ add_library(gufo_core STATIC
   src/formats/image/image.cpp
   src/formats/png/cpp/png.cpp
   src/platform/crypto/sha256.cpp
+  src/runtime/cache/checkpoint_events.cpp
   src/formats/gguf/cpp/gguf_reader.cpp
   src/formats/gguf/cpp/gguf_identity.cpp
   src/runtime/constraint/json_constraint.cpp
   src/runtime/constraint/json_constraint_forced.cpp
+  src/runtime/constraint/json_constraint_reasoning.cpp
+  src/runtime/constraint/json_constraint_state.cpp
   src/runtime/constraint/json_tool_syntax.cpp
+  src/runtime/constraint/json_tool_tags.cpp
   src/runtime/constraint/json_schema_lexeme.cpp
   src/runtime/constraint/json_schema_regex.cpp
   src/runtime/lora/text_adapter.cpp
@@ -654,7 +726,8 @@ if(NOT WIN32)
   target_sources(gufo_serving PRIVATE src/serving/text/tp_executor.cpp
     src/serving/text/tp_executor_worker.cpp
     src/serving/text/tp_serve.cpp)
-  target_link_libraries(gufo_serving PUBLIC gufo_tp_control gufo_tp_peer_store)
+  target_link_libraries(gufo_serving PUBLIC gufo_tp_control gufo_tp_peer_store
+    gufo_distributed_host)
   # `gufo serve llm --tp-world-size 2` (inference_backend.cpp,
   # text_serve_launch.cpp).
   target_compile_definitions(gufo_serving PUBLIC GUFO_HAS_TP2=1)
@@ -695,6 +768,7 @@ add_library(gufo_http STATIC
   src/serving/api/video_api.cpp
   src/serving/vision/video_jobs/cpp/video_jobs.cpp
   src/serving/api/api_routes.cpp
+  src/serving/api/cache_events_api.cpp
   src/serving/api/multipart.cpp
   src/serving/api/websocket_upgrade.cpp
   src/protocol/websocket/cpp/websocket.cpp
@@ -1058,7 +1132,8 @@ function(gufo_qwen_image_21_register_tests)
       ${PROJECT_SOURCE_DIR}/tests/models/qwen_image_21/weights_test.cpp)
     target_compile_definitions(qwen_image_21_weight_upload_test PRIVATE
       GUFO_TEST_WEIGHT_UPLOAD=1)
-    target_link_libraries(qwen_image_21_weight_upload_test PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip)
+    target_link_libraries(qwen_image_21_weight_upload_test PRIVATE
+      gufo_qwen_image_21 gufo_qwen_image_21_hip hip::host)
     add_test(NAME qwen_image_21_weight_upload_test COMMAND qwen_image_21_weight_upload_test)
     set_tests_properties(qwen_image_21_weight_upload_test PROPERTIES
       LABELS "gpu;qwen-image" SKIP_RETURN_CODE 77)
@@ -1102,8 +1177,13 @@ endfunction()
     PASS_REGULAR_EXPRESSION
       "gufo version ${GUFO_RELEASE_VERSION} \\(${GUFO_REVISION}\\)")
 
+  # CLI smoke test: help exits 0 and an unknown option exits nonzero. The
+  # command lines themselves are covered by `cargo test -p gufo-cli`.
   add_test(NAME gufo_help COMMAND gufo --help)
-  set_tests_properties(gufo_help PROPERTIES LABELS "cpu")
+  set_tests_properties(gufo_help PROPERTIES LABELS "cpu;cli")
+  add_test(NAME gufo_unknown_option COMMAND gufo --gufo-no-such-option)
+  set_tests_properties(gufo_unknown_option PROPERTIES
+    LABELS "cpu;cli" WILL_FAIL TRUE)
 
   add_test(NAME gufo_probe COMMAND gufo probe)
   set_tests_properties(gufo_probe PROPERTIES LABELS "cpu")
@@ -1155,7 +1235,8 @@ endfunction()
   add_test(NAME tp_control_test COMMAND tp_control_test)
   set_tests_properties(tp_control_test PROPERTIES LABELS "cpu;tp2" TIMEOUT 30)
 
-  # `gufo serve llm --tp-*` usage errors, before anything pairs.
+  # `gufo serve llm --tp-*` usage errors, and the transport the ranks choose
+  # while they pair over loopback.
   add_executable(tp_serve_options_test
     tests/serving/text/tp_serve_options_test.cpp)
   target_link_libraries(tp_serve_options_test PRIVATE gufo_serve_launch)
@@ -1210,6 +1291,12 @@ endfunction()
     GUFO_JSON_CONSTRAINT_GRAMMARS="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/json_constraint_grammars.json")
   add_test(NAME json_constraint_test COMMAND json_constraint_test)
   set_tests_properties(json_constraint_test PROPERTIES LABELS "cpu;json;sampling")
+
+  # Every ICU service Gufo calls works with the ICU data it ships with.
+  add_executable(icu_data_test tests/runtime/icu_data_test.cpp)
+  target_link_libraries(icu_data_test PRIVATE ICU::uc ICU::i18n)
+  add_test(NAME icu_data_test COMMAND icu_data_test)
+  set_tests_properties(icu_data_test PROPERTIES LABELS "cpu;correctness")
 
   add_executable(json_schema_test tests/runtime/constraint/json_schema_test.cpp)
   target_link_libraries(json_schema_test PRIVATE gufo_core)
@@ -1269,24 +1356,23 @@ endfunction()
   add_test(NAME admission_memory_test COMMAND admission_memory_test)
   set_tests_properties(admission_memory_test PROPERTIES LABELS "cpu;hip;core")
 
+  add_executable(arch_product_test tests/runtime/hip/arch_product_test.cpp)
+  target_link_libraries(arch_product_test PRIVATE gufo_core)
+  add_test(NAME arch_product_test COMMAND arch_product_test)
+  set_tests_properties(arch_product_test PROPERTIES LABELS "cpu;hip;core")
+
   add_executable(sampling_test tests/runtime/sampling/sampling_test.cpp)
   target_link_libraries(sampling_test PRIVATE gufo_core)
   add_test(NAME sampling_test COMMAND sampling_test)
   set_tests_properties(sampling_test PROPERTIES LABELS "cpu;sampling")
-  # The Rust token sampler against a frozen copy of the C++ it replaced.
+  # The Rust token sampler against the bit patterns recorded from the C++ it
+  # replaced.
   add_executable(sampling_parity_test
-    tests/runtime/sampling/sampling_parity_test.cpp
-    tests/runtime/sampling/sampling_reference.cpp
-    tests/runtime/sampling/sampling_reference_row.cpp)
+    tests/runtime/sampling/sampling_parity_test.cpp)
   target_link_libraries(sampling_parity_test PRIVATE gufo_core)
-  # The frozen softmax-bracket error bounds were swept without FMA contraction.
-  if (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
-    set_property(SOURCE tests/runtime/sampling/sampling_reference_row.cpp
-      APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
-  elseif (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    set_property(SOURCE tests/runtime/sampling/sampling_reference_row.cpp
-      APPEND PROPERTY COMPILE_OPTIONS /clang:-ffp-contract=off)
-  endif()
+  # The recorded bits depend on the C runtime's exp and log.
+  target_include_directories(sampling_parity_test PRIVATE
+    "${CMAKE_SOURCE_DIR}/tests/runtime/sampling/$<IF:$<PLATFORM_ID:Windows>,msvc,glibc>")
   add_test(NAME sampling_parity_test COMMAND sampling_parity_test)
   set_tests_properties(sampling_parity_test PROPERTIES LABELS "cpu;sampling" TIMEOUT 120)
 
@@ -1389,32 +1475,28 @@ endfunction()
   set_tests_properties(chat_request_test PROPERTIES
     LABELS "cpu;server;api;openai;correctness")
 
-  # The Rust embedding request decoder against the frozen C++ handler; no
-  # sockets or device.
+  # The Rust embedding request decoder with expected outcomes; no sockets or
+  # device.
   add_executable(embedding_request_test
-    tests/serving/api/embedding_request_test.cpp
-    tests/serving/api/embeddings_api_reference.cpp)
+    tests/serving/api/embedding_request_test.cpp)
   target_link_libraries(embedding_request_test PRIVATE gufo_http)
   add_test(NAME embedding_request_test COMMAND embedding_request_test)
   set_tests_properties(embedding_request_test PROPERTIES
     LABELS "cpu;server;api;embedding;correctness")
 
-  # The Rust image request decoder against the frozen C++ handlers; no
-  # sockets, device or model.
+  # The Rust image request decoder with expected outcomes; no sockets, device
+  # or model.
   add_executable(image_request_test
-    tests/serving/api/image_request_test.cpp
-    tests/serving/api/image_api_reference.cpp
-    tests/serving/api/sdapi_reference.cpp)
+    tests/serving/api/image_request_test.cpp)
   target_link_libraries(image_request_test PRIVATE gufo_http gufo_llm_cli)
   add_test(NAME image_request_test COMMAND image_request_test)
   set_tests_properties(image_request_test PROPERTIES
     LABELS "cpu;server;api;image;correctness")
 
-  # The Rust speech request decoder against the frozen C++ handler; no
-  # sockets, device or model.
+  # The Rust speech request decoder with expected outcomes; no sockets,
+  # device or model.
   add_executable(speech_request_test
-    tests/serving/api/speech_request_test.cpp
-    tests/serving/api/audio_tts_api_reference.cpp)
+    tests/serving/api/speech_request_test.cpp)
   target_link_libraries(speech_request_test PRIVATE gufo_http)
   add_test(NAME speech_request_test COMMAND speech_request_test)
   set_tests_properties(speech_request_test PROPERTIES
@@ -1441,6 +1523,20 @@ endfunction()
   set_tests_properties(media_video_test PROPERTIES
     LABELS "cpu;server;correctness" TIMEOUT 60 SKIP_RETURN_CODE 77)
 
+  # The decoders, formats, filters and H.264 + AAC encode Gufo runs FFmpeg
+  # for; the Nix FFmpeg runs the same script as its install check.
+  find_program(GUFO_FFMPEG_CHECK_PROGRAM NAMES "${GUFO_FFMPEG_EXECUTABLE}")
+  find_program(GUFO_FFPROBE_CHECK_PROGRAM NAMES "${GUFO_FFPROBE_EXECUTABLE}")
+  if (GUFO_FFMPEG_CHECK_PROGRAM AND GUFO_FFPROBE_CHECK_PROGRAM)
+    add_test(NAME ffmpeg_capabilities_test COMMAND "${CMAKE_COMMAND}"
+      "-DFFMPEG=${GUFO_FFMPEG_CHECK_PROGRAM}"
+      "-DFFPROBE=${GUFO_FFPROBE_CHECK_PROGRAM}"
+      "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/ffmpeg_capabilities_test"
+      -P "${PROJECT_SOURCE_DIR}/cmake/check_ffmpeg.cmake")
+    set_tests_properties(ffmpeg_capabilities_test PROPERTIES
+      LABELS "cpu;ffmpeg;correctness" TIMEOUT 60)
+  endif()
+
   add_executable(rerank_api_test tests/serving/api/rerank_api_test.cpp)
   target_link_libraries(rerank_api_test PRIVATE gufo_http)
   add_test(NAME rerank_api_test COMMAND rerank_api_test)
@@ -1462,6 +1558,12 @@ endfunction()
 
   # These HTTP/WebSocket suites drive raw POSIX sockets or fork() directly.
   if (NOT WIN32)
+  add_executable(cache_events_api_test tests/serving/api/cache_events_api_test.cpp)
+  target_link_libraries(cache_events_api_test PRIVATE gufo_http)
+  target_compile_options(cache_events_api_test PRIVATE -UNDEBUG)
+  add_test(NAME cache_events_api_test COMMAND cache_events_api_test)
+  set_tests_properties(cache_events_api_test PROPERTIES LABELS "cpu;server;http;cache" TIMEOUT 30)
+
   add_executable(http_server_test tests/serving/api/http_server_test.cpp)
   target_link_libraries(http_server_test PRIVATE gufo_http)
   add_test(NAME http_server_test COMMAND http_server_test)
@@ -1518,13 +1620,6 @@ endfunction()
       $<TARGET_FILE:gufo>)
   set_tests_properties(serve_port_env_test PROPERTIES LABELS "cpu;server;cli" TIMEOUT 30)
 
-  # Help, parse-error and exit-code goldens for every command line.
-  # Re-record with `--record` when the CLI changes on purpose.
-  add_test(NAME cli_parity_test
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/cli_parity.py
-      --check $<TARGET_FILE:gufo> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/cli_parity)
-  set_tests_properties(cli_parity_test PROPERTIES LABELS "cpu;cli" TIMEOUT 60)
-
   # Banner glyph choice vs glibc-accepted UTF-8 locale spellings
   # (src/cli/banner.cpp); drives the binary on a pty, so POSIX only.
   if (NOT WIN32)
@@ -1540,6 +1635,12 @@ endfunction()
   set_tests_properties(kernel_resources_parser_test PROPERTIES
     LABELS "cpu;kernels" TIMEOUT 30)
 
+  add_test(NAME device_code_check_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/device_code_test.py)
+  set_tests_properties(device_code_check_test PROPERTIES
+    LABELS "cpu;repository" TIMEOUT 30)
+
   add_test(NAME check_extension_isolation_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_extension_isolation_test.py)
@@ -1549,6 +1650,16 @@ endfunction()
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_source_layout_test.py)
   set_tests_properties(check_source_layout_test PROPERTIES
+    LABELS "cpu;repository" TIMEOUT 60)
+  # Every library Gufo opens itself is in src/platform/os/runtime_libraries.json,
+  # and packages fail without it (tools/ci/runtime_bundle.py).
+  add_test(NAME check_runtime_libraries_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_runtime_libraries_test.py)
+  add_test(NAME runtime_bundle_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/runtime_bundle_test.py)
+  set_tests_properties(check_runtime_libraries_test runtime_bundle_test PROPERTIES
     LABELS "cpu;repository" TIMEOUT 60)
   # Review guide: risk ranking, include graph, mirrored tests and reviewed checks
   # (tools/ci/review-risk.py, tools/ci/review-checks.json).
@@ -1598,15 +1709,32 @@ endfunction()
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_docs_test.py)
   set_tests_properties(check_docs_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
 
+  add_test(NAME benchmarks_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/benchmarks_test.py)
+  set_tests_properties(benchmarks_test PROPERTIES LABELS "cpu;docs" TIMEOUT 120)
+
   add_test(NAME check_pr_title_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_pr_title_test.py)
   set_tests_properties(check_pr_title_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
 
+  # Benchmark freshness gate of perf pull requests (tools/ci/check-benchmarks-fresh.py).
+  add_test(NAME check_benchmarks_fresh_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_benchmarks_fresh_test.py)
+  set_tests_properties(check_benchmarks_fresh_test PROPERTIES
+    LABELS "cpu;repository" TIMEOUT 120)
+
   add_test(NAME cache_growth_test
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/cache_growth_test.py)
   set_tests_properties(cache_growth_test PROPERTIES LABELS "cpu;repository" TIMEOUT 30)
+
+  add_test(NAME next_release_version_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/next_release_version_test.py)
+  set_tests_properties(next_release_version_test PROPERTIES LABELS "cpu;repository" TIMEOUT 30)
 
   add_test(NAME hip_ccache_device_test
     COMMAND ${Python3_EXECUTABLE}
@@ -1795,16 +1923,15 @@ endfunction()
     set_tests_properties(video_jobs_test PROPERTIES
       LABELS "cpu;server;video;minimax-h3;queue;cancellation;quality")
 
-    # The Rust video job service against the frozen C++ one it replaced.
-    add_executable(video_jobs_reference_test
-      tests/serving/vision/video_jobs_reference_test.cpp
-      tests/serving/vision/video_jobs_reference.cpp
+    # Video job scenarios with expected transcripts.
+    add_executable(video_jobs_scenario_test
+      tests/serving/vision/video_jobs_scenario_test.cpp
       src/serving/vision/video_jobs/cpp/video_jobs.cpp
     )
-    target_link_libraries(video_jobs_reference_test PRIVATE gufo_logging gufo_core
+    target_link_libraries(video_jobs_scenario_test PRIVATE gufo_logging gufo_core
       ${gufo_minimax_h3_test_libraries} gufo_cache gufo_ext_runtime)
-    add_test(NAME video_jobs_reference_test COMMAND video_jobs_reference_test)
-    set_tests_properties(video_jobs_reference_test PROPERTIES
+    add_test(NAME video_jobs_scenario_test COMMAND video_jobs_scenario_test)
+    set_tests_properties(video_jobs_scenario_test PROPERTIES
       LABELS "cpu;server;video;minimax-h3;queue;cancellation;correctness")
 
     add_executable(video_api_test
@@ -1818,11 +1945,10 @@ endfunction()
     set_tests_properties(video_api_test PROPERTIES
       LABELS "cpu;server;api;video;minimax-h3;quality")
 
-    # The Rust video request decoder against the frozen C++ handler; no
-    # sockets, device, model or job storage.
+    # The Rust video request decoder with expected outcomes; no sockets,
+    # device, model or job storage.
     add_executable(video_request_test
       tests/serving/api/video_request_test.cpp
-      tests/serving/api/video_api_reference.cpp
       src/serving/api/multipart.cpp
       src/serving/api/video_api.cpp
       src/serving/vision/video_jobs/cpp/video_jobs.cpp
@@ -1908,6 +2034,16 @@ endfunction()
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/functional/test_cache_workloads.py)
   set_tests_properties(cache_workloads_test PROPERTIES LABELS "cpu;server;functional")
+  # Unit tests of the functional suites' own checks; no server or model.
+  # test_devlab, test_impact and test_report run in checks.yml.
+  add_test(NAME functional_harness_test
+    COMMAND ${Python3_EXECUTABLE} -m unittest
+      test_agent_catalog test_agent_long test_cache_stalls test_long_context
+      test_publication_wait test_qwen_recovery test_sampling_defaults
+      test_service_http test_steering_batches test_tool_choice
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/tests/functional)
+  set_tests_properties(functional_harness_test PROPERTIES
+    LABELS "cpu;functional" TIMEOUT 60)
   # the fault runner needs the Linux-only gate library
   if (NOT WIN32)
   add_test(NAME cache_disk_faults_test
@@ -1936,7 +2072,10 @@ endfunction()
   add_executable(linux_sysfs_test tests/runtime/diagnostics/linux_sysfs_test.cpp)
   target_link_libraries(linux_sysfs_test PRIVATE gufo_diagnostics gufo_platform)
   add_test(NAME linux_sysfs_test COMMAND linux_sysfs_test)
-  set_tests_properties(linux_sysfs_test PROPERTIES LABELS "cpu;diagnostics")
+  # The test describes its GPUs through a fake sysfs. Hide the host's GPUs
+  # from HIP builds, which would otherwise merge in HIP device 0.
+  set_tests_properties(linux_sysfs_test PROPERTIES LABELS "cpu;diagnostics"
+    ENVIRONMENT "HIP_VISIBLE_DEVICES=-1")
 
   add_executable(bandwidth_test tests/runtime/diagnostics/bandwidth_test.cpp)
   target_compile_definitions(bandwidth_test PRIVATE TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/diagnostics"
@@ -2017,6 +2156,10 @@ endfunction()
   add_test(NAME yue2_cpu_test COMMAND yue2_cpu_test)
   set_tests_properties(yue2_cpu_test PROPERTIES
     LABELS "cpu;models;yue2;quality")
+  add_test(NAME yue2_tokenizer_test COMMAND yue2_cpu_test --external-model)
+  set_tests_properties(yue2_tokenizer_test PROPERTIES
+    LABELS "cpu;models;yue2;tokenizer;quality;external-model"
+    SKIP_RETURN_CODE 77)
   endif()
 
   if (TARGET gufo_qwen3_tts)
@@ -2107,6 +2250,11 @@ endfunction()
   add_test(NAME minimax_h3_tokenizer_test COMMAND minimax_h3_tokenizer_test)
   set_tests_properties(minimax_h3_tokenizer_test PROPERTIES
     LABELS "cpu;models;minimax-h3;tokenizer;quality")
+  add_test(NAME minimax_h3_tokenizer_corpus_test
+    COMMAND minimax_h3_tokenizer_test --external-model)
+  set_tests_properties(minimax_h3_tokenizer_corpus_test PROPERTIES
+    LABELS "cpu;models;minimax-h3;tokenizer;quality;external-model"
+    SKIP_RETURN_CODE 77)
 
   add_executable(minimax_h3_sampling_test
     tests/models/minimax_h3_sampling_test.cpp)
@@ -2281,6 +2429,24 @@ endfunction()
     set_tests_properties(platform_rdma_events_old_test PROPERTIES
       LABELS "cpu;platform" TIMEOUT 30 ENVIRONMENT
       "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_old>")
+    # The TP communicator's fatal path when the driver stops the link,
+    # against the same fake (injected flushed completion and ENOTCONN).
+    if(TARGET gufo_distributed_hip)
+      add_executable(distributed_rdma_link_stop_test
+        tests/runtime/distributed/rdma_link_stop_test.cpp)
+      set_source_files_properties(
+        tests/runtime/distributed/rdma_link_stop_test.cpp
+        PROPERTIES LANGUAGE HIP)
+      target_link_libraries(distributed_rdma_link_stop_test PRIVATE
+        gufo_distributed_hip hip::host ${CMAKE_DL_LIBS})
+      add_dependencies(distributed_rdma_link_stop_test
+        platform_rdma_fake_verbs_current)
+      add_test(NAME distributed_rdma_link_stop_test
+        COMMAND distributed_rdma_link_stop_test)
+      set_tests_properties(distributed_rdma_link_stop_test PROPERTIES
+        LABELS "distributed;hip;gpu;rdna35" TIMEOUT 60 ENVIRONMENT
+        "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:platform_rdma_fake_verbs_current>")
+    endif()
   endif()
 
   add_library(npu_dispatch_fixture SHARED tests/platform/npu/npu_dispatch_fixture.cpp)

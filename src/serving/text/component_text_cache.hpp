@@ -117,7 +117,8 @@ public:
                      const std::optional<TextRunnerDiskCacheOptions>&,
                      bool automatic_ram = false, std::size_t ceiling_bytes = 0,
                      bool ram_enabled = true,
-                     TextRunnerExpertCacheClaim experts = {});
+                     TextRunnerExpertCacheClaim experts = {},
+                     std::function<std::size_t()> automatic_ram_limit = {});
   ~ComponentTextCache();
   // Tests only. While one is alive, caches constructed on its thread wait at
   // most `other_cap` for another conversation's disk writes that read the
@@ -266,6 +267,11 @@ public:
   [[nodiscard]] std::optional<TextPendingPublication> PendingPublication(
       std::span<const ContinuationToken> prompt,
       const TextPromptContext* context, std::uint64_t checkpoint_id = 0) const;
+  // The disk writer's counters; none without a disk cache. `pending` counts
+  // each queued or active write until its completion has run and its job,
+  // with what it charged, is released.
+  [[nodiscard]] std::optional<cache::PersistenceQueueStats> PersistenceStats()
+      const;
   // When the checkpoint Acquire would select for `prompt` is only on disk,
   // starts reading its files into the page cache on a worker and returns a
   // flag set when that finishes. Null when there is nothing to read, when

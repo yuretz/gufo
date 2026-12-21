@@ -205,7 +205,7 @@ public:
   /// Whether text LoRA can target this model. Custom stages or weight
   /// sources require stages that opt in through kTextAdapters.
   [[nodiscard]] bool SupportsTextLora() const noexcept;
-  /// Uploads a GGUF adapter declaring only the supported trunk sites.
+  /// Uploads a GGUF adapter declaring only the supported sites.
   /// Throws std::invalid_argument for an unsupported model or adapter.
   ext::TextLoraRegistration RegisterLora(const std::string& path);
   /// A control-vector GGUF steering every trunk layer's mixer and MoE
@@ -249,6 +249,11 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
+  /// Opens the DFlash2 drafter at `path` over the trunk's embedding and head
+  /// rows (dflash2_attach.cpp). Needs the device model and weight source;
+  /// `planar_head`: output() becomes planar (MakeHeadPlanar) after it.
+  [[nodiscard]] bool OpenDflash2(const std::string& path, bool planar_head,
+                                 std::string* error_msg);
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
@@ -415,8 +420,11 @@ public:
   [[nodiscard]] static bool EvaluateBatch(
       std::span<const AdvanceRequest> requests,
       std::string* error_msg = nullptr);
-  [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ ? std::span<const float>(logits_) : std::span<const float>{};
+  /// The frontier's full logits; empty before a successful sync, or when a
+  /// screened row cannot be completed (CompleteLogits).
+  [[nodiscard]] std::span<const float> Logits() const {
+    return valid_ && CompleteLogits(nullptr) ? std::span<const float>(logits_)
+                                             : std::span<const float>{};
   }
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept;
@@ -459,7 +467,7 @@ public:
   [[nodiscard]] NgramTotals NgramRowTotals() const noexcept;
 
   /// Compatibility version; bump on payload or inference arithmetic changes.
-  static constexpr std::uint32_t kSnapshotPayloadVersion = 20;
+  static constexpr std::uint32_t kSnapshotPayloadVersion = 21;
   /// Bytes a snapshot of the current context occupies.
   [[nodiscard]] std::uint64_t SnapshotBytes() const;
   [[nodiscard]] std::uint64_t PrefillCheckpointBytes(
@@ -557,6 +565,9 @@ private:
   bool AppendLookup(PendingDecode& pending, bool stop_at_eos,
                     std::size_t minimum = 1, bool require_resume = false,
                     bool long_match = false);
+  /// A copy from view_tokens_ (ExtendLineView) starting at `start`.
+  bool AppendViewLookup(PendingDecode& pending, std::size_t start,
+                        bool stop_at_eos, std::size_t minimum);
   /// A greedy drafterless step: verifies the grammar's forced tokens after
   /// the anchor, at most `cap` rows in all.
   void AppendForcedSpan(PendingDecode& pending,
@@ -588,7 +599,23 @@ private:
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   std::vector<std::int32_t> tokens_;
-  std::vector<float> logits_;
+  /// The frontier's logits. A decode step may leave them screened
+  /// (rocm::Executor::Forward's screen_top): logits_screened_ names that
+  /// pass, logits_screened_row_ its row, logits_screened_top_ the widest
+  /// selection they serve and logits_screened_exact_ the penalized tokens
+  /// they hold, and CompleteLogits() makes them full, also for
+  /// const readers. Every other writer resets logits_screened_ to 0.
+  mutable std::vector<float> logits_;
+  mutable std::uint64_t logits_screened_{0};
+  std::uint32_t logits_screened_row_{0};
+  std::uint32_t logits_screened_top_{0};
+  std::vector<std::int32_t> logits_screened_exact_;  ///< its exact tokens
+  /// The screened logits_ serve `sampler`'s selection.
+  [[nodiscard]] bool ScreenedLogitsServe(
+      const sampling::SamplerState& sampler) const;
+  /// Replaces a screened logits_ row with the full head's; true when it is
+  /// full.
+  [[nodiscard]] bool CompleteLogits(std::string* error_msg) const;
   std::int32_t draft_token_{0};
   float draft_confidence_{1.0F};  ///< the head's probability of draft_token_
   std::vector<float> verify_logits_;
@@ -596,6 +623,17 @@ private:
   MtpLengthController draft_length_;
   /// Index of tokens_ for prompt lookup (single-session MTP drafts).
   speculative::PromptLookup<> lookup_;
+  /// The prompt's numbered lines (tool output such as `cat -n`) as an answer
+  /// copying them writes them: without their line numbers, retokenized
+  /// (speculative::StripNumberedLines). Greedy copies also look here; a
+  /// negative token separates blocks. Rebuilt from tokens_ when needed, so
+  /// snapshots carry no state for it.
+  speculative::PromptLookup<> view_lookup_;
+  std::vector<std::int32_t> view_tokens_;
+  std::size_t view_scanned_{0};
+  std::int32_t view_last_{-1};
+  void ClearLineView();
+  void ExtendLineView();
   /// Cached position of the first `</think>` committed in the current request
   /// (at or after `lookup_`'s `request_start`), recomputed lazily from
   /// `tokens_` so snapshots need no extra state.

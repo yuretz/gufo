@@ -192,6 +192,15 @@ struct MediaJobStore::Impl {
   std::deque<std::shared_ptr<Job>> queue;
   bool stopping{false};
   std::thread worker;
+  /// `queue.size()` and the running job count as of the last change; written
+  /// under `mutex`, read without it.
+  std::atomic<std::uint64_t> queued_count{0};
+  std::atomic<std::uint64_t> running_count{0};
+
+  // Caller holds `mutex`.
+  void PublishQueue() {
+    queued_count.store(queue.size(), std::memory_order_release);
+  }
 
   std::int64_t Now() const { return options.now ? options.now() : SystemNow(); }
 
@@ -232,6 +241,7 @@ struct MediaJobStore::Impl {
           Finish(*queued, MediaJobStatus::kCancelled, "cancelled",
                  "the server is stopping");
         queue.clear();
+        PublishQueue();
         changed.notify_all();
         return;
       }
@@ -239,9 +249,11 @@ struct MediaJobStore::Impl {
         continue;
       auto job = queue.front();
       queue.pop_front();
+      PublishQueue();
       if (job->cancel.load())
         continue;
       job->snapshot.status = MediaJobStatus::kInProgress;
+      running_count.store(1, std::memory_order_release);
       changed.notify_all();
       MediaWork work = std::move(job->work);
       lock.unlock();
@@ -265,6 +277,7 @@ struct MediaJobStore::Impl {
         // Logging allocates too; a failed cleanup leaves files to expiry.
       }
       lock.lock();
+      running_count.store(0, std::memory_order_release);
       if (job->deleted) {
         RemoveDirectory(job->directory);
       } else if (job->cancel.load()) {
@@ -333,9 +346,15 @@ const std::string& MediaJobStore::initialization_error() const noexcept {
   return impl_->initialization_error;
 }
 
+MediaJobCounts MediaJobStore::counts() const noexcept {
+  return {.queued = impl_->queued_count.load(std::memory_order_acquire),
+          .running = impl_->running_count.load(std::memory_order_acquire)};
+}
+
 MediaJobStore::Created MediaJobStore::Create(
     std::string_view prefix, std::string kind, std::string model,
-    json::Value metadata, const MediaStage& stage, MediaWork work) {
+    json::Value metadata, const MediaStage& stage, MediaWork work,
+    std::string suffix) {
   if (!ready())
     return {.result = MediaJobResult::kIoError,
             .job = std::nullopt,
@@ -348,10 +367,11 @@ MediaJobStore::Created MediaJobStore::Create(
               .job = std::nullopt,
               .error = "the media job queue is full"};
   }
+  if (suffix.empty())
+    suffix = impl_->options.id_factory ? impl_->options.id_factory()
+                                       : RandomSuffix();
   auto job = std::make_shared<Impl::Job>();
-  job->snapshot.id = std::string(prefix) + "_" +
-                     (impl_->options.id_factory ? impl_->options.id_factory()
-                                                : RandomSuffix());
+  job->snapshot.id = std::string(prefix) + "_" + suffix;
   job->snapshot.kind = std::move(kind);
   job->snapshot.model = std::move(model);
   job->snapshot.created_at = impl_->Now();
@@ -361,18 +381,20 @@ MediaJobStore::Created MediaJobStore::Create(
   job->directory = impl_->options.root / job->snapshot.id;
   job->work = std::move(work);
   std::error_code error;
-  std::filesystem::create_directories(job->directory, error);
-  if (!error) {
-    std::ofstream marker(job->directory / kMarker);
-    if (!marker)
-      error = std::make_error_code(std::errc::io_error);
-  }
-  if (error) {
+  // The directory claims the ID: it lives from here until the job is gone.
+  const bool claimed = std::filesystem::create_directory(job->directory, error);
+  if (!claimed && !error)
+    return {.result = MediaJobResult::kExists,
+            .job = std::nullopt,
+            .error = "job " + job->snapshot.id + " already exists"};
+  if (claimed && !std::ofstream(job->directory / kMarker)) {
+    error = std::make_error_code(std::errc::io_error);
     RemoveDirectory(job->directory);
+  }
+  if (error)
     return {.result = MediaJobResult::kIoError,
             .job = std::nullopt,
             .error = "cannot create the job directory: " + error.message()};
-  }
   // Staging runs outside the lock: it may copy a large input.
   if (stage) {
     std::string stage_error;
@@ -398,6 +420,7 @@ MediaJobStore::Created MediaJobStore::Create(
   }
   impl_->jobs.emplace(job->snapshot.id, job);
   impl_->queue.push_back(job);
+  impl_->PublishQueue();
   impl_->changed.notify_all();
   Logger::Info("media", "job=" + job->snapshot.id +
                             " event=queued kind=" + job->snapshot.kind +
@@ -447,6 +470,7 @@ std::optional<MediaJobSnapshot> MediaJobStore::Delete(std::string_view id) {
   const auto queued = std::ranges::find(impl_->queue, job);
   if (queued != impl_->queue.end())
     impl_->queue.erase(queued);
+  impl_->PublishQueue();
   if (job->snapshot.status == MediaJobStatus::kInProgress)
     job->deleted = true;
   else

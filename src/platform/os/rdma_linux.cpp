@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -207,6 +209,90 @@ bool Available(std::string* error) {
   return LoadVerbs(error) != nullptr;
 }
 
+namespace {
+
+// The CPUs of a sysfs or procfs CPU list such as "0-7,16-23".
+std::vector<int> ReadCpuList(const std::filesystem::path& path) {
+  std::vector<int> out;
+  std::ifstream in(path);
+  std::string text;
+  if (!std::getline(in, text))
+    return out;
+  std::size_t at = 0;
+  while (at < text.size()) {
+    char* end = nullptr;
+    const long first = std::strtol(text.c_str() + at, &end, 10);
+    if (end == text.c_str() + at)
+      break;
+    long last = first;
+    at = static_cast<std::size_t>(end - text.c_str());
+    if (at < text.size() && text[at] == '-') {
+      last = std::strtol(text.c_str() + at + 1, &end, 10);
+      at = static_cast<std::size_t>(end - text.c_str());
+    }
+    for (long c = std::max(first, 0L); c <= last && c < 4096; ++c)
+      out.push_back(static_cast<int>(c));
+    if (at >= text.size() || text[at] != ',')
+      break;
+    ++at;
+  }
+  return out;
+}
+
+}  // namespace
+
+std::vector<int> InterruptCpus() {
+  namespace fs = std::filesystem;
+  std::vector<int> cpus;
+  std::error_code ec;
+  for (const auto& entry :
+       fs::directory_iterator("/sys/class/infiniband", ec)) {
+    // The nearest ancestor of the device with MSI interrupts: its PCI
+    // function.
+    fs::path at = fs::canonical(entry.path() / "device", ec);
+    while (!ec && !at.empty() && at != at.root_path() &&
+           !fs::exists(at / "msi_irqs", ec))
+      at = at.parent_path();
+    if (ec || at.empty() || at == at.root_path())
+      continue;
+    for (const auto& irq : fs::directory_iterator(at / "msi_irqs", ec)) {
+      const auto list =
+          ReadCpuList(fs::path("/proc/irq") / irq.path().filename() /
+                      "effective_affinity_list");
+      // A wide list is no placement.
+      if (list.size() <= 2)
+        cpus.insert(cpus.end(), list.begin(), list.end());
+    }
+  }
+  std::vector<int> siblings;
+  for (const int cpu : cpus) {
+    const auto list =
+        ReadCpuList("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                    "/topology/thread_siblings_list");
+    siblings.insert(siblings.end(), list.begin(), list.end());
+  }
+  cpus.insert(cpus.end(), siblings.begin(), siblings.end());
+  std::sort(cpus.begin(), cpus.end());
+  cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+  return cpus;
+}
+
+namespace {
+
+/// The device's node description from sysfs, without its trailing newline.
+std::string ReadNodeDesc(const std::string& name) {
+  std::ifstream in("/sys/class/infiniband/" + name + "/node_desc");
+  std::string text;
+  std::getline(in, text);
+  while (!text.empty() &&
+         (text.back() == '\n' || text.back() == ' ' || text.back() == '\0')) {
+    text.pop_back();
+  }
+  return text;
+}
+
+}  // namespace
+
 bool ListDevices(std::vector<DeviceInfo>* devices, std::string* error) {
   devices->clear();
   const Verbs* verbs = LoadVerbs(error);
@@ -230,6 +316,7 @@ bool ListDevices(std::vector<DeviceInfo>* devices, std::string* error) {
     const char* name = verbs->get_device_name(list[at]);
     DeviceInfo info;
     info.name = name != nullptr ? name : "?";
+    info.node_desc = ReadNodeDesc(info.name);
     ibv_context* context = verbs->open_device(list[at]);
     if (context == nullptr) {
       info.error = Errno(("RDMA device " + info.name).c_str(), errno);
@@ -280,6 +367,16 @@ struct Device::Impl {
   // Counts recorded failures, so a wait skips the lock and the event read
   // while nothing failed since its last check.
   std::atomic<std::uint64_t> failures{0};
+  // A work request completed flushed or out of retries, or a queue pair could
+  // not be created or was not connected (Device::LinkStopped).
+  std::atomic<bool> link_stopped{false};
+
+  /// Records a verb's errno: ENOTCONN means the driver stopped the link.
+  void NoteErrno(int code) noexcept {
+    if (code == ENOTCONN) {
+      link_stopped.store(true, std::memory_order_release);
+    }
+  }
 
   ~Impl() {
     if (pd != nullptr) {
@@ -414,6 +511,10 @@ LinkLayer Device::link_layer() const noexcept {
 
 bool Device::CheckEvents(std::string* error) {
   return impl_->Check(std::nullopt, error);
+}
+
+bool Device::LinkStopped() const noexcept {
+  return impl_->link_stopped.load(std::memory_order_acquire);
 }
 
 std::unique_ptr<Device> Device::Open(const std::string& name, std::uint8_t port,
@@ -672,6 +773,10 @@ struct CompletionQueue::Impl {
     for (int at = 0; at < found; ++at) {
       const auto& completion = completions[at];
       if (completion.status != 0) {
+        if (completion.status == kStatusWorkRequestFlushed ||
+            completion.status == kStatusRetryExceeded) {
+          device->link_stopped.store(true, std::memory_order_release);
+        }
         const char* status = verbs->wc_status_str != nullptr
                                  ? verbs->wc_status_str(completion.status)
                                  : nullptr;
@@ -889,7 +994,9 @@ bool CreateQueuePair(QueuePair::Impl& impl, std::uint32_t send_depth,
   attributes.qp_type = kQpTypeRc;
   impl.qp = verbs.create_qp(impl.device->pd, &attributes);
   if (impl.qp == nullptr) {
-    SetError(error, Errno("RDMA queue pair", errno));
+    const int code = errno;
+    impl.device->NoteErrno(code);
+    SetError(error, Errno("RDMA queue pair", code));
     return false;
   }
   {
@@ -996,6 +1103,7 @@ bool QueuePair::Connect(const Peer& peer, std::string* error) {
           kAttrState | kAttrAddress | kAttrPathMtu | kAttrDestination |
               kAttrReceiveSequence | kAttrMaxDestReadAtomic | kAttrMinRnrTimer);
       result != 0) {
+    impl_->device->NoteErrno(result);
     SetError(error, Errno("RDMA queue pair ready-to-receive", result));
     return false;
   }
@@ -1011,6 +1119,7 @@ bool QueuePair::Connect(const Peer& peer, std::string* error) {
           kAttrState | kAttrTimeout | kAttrRetryCount | kAttrRnrRetry |
               kAttrSendSequence | kAttrMaxReadAtomic);
       result != 0) {
+    impl_->device->NoteErrno(result);
     SetError(error, Errno("RDMA queue pair ready-to-send", result));
     return false;
   }
@@ -1029,6 +1138,7 @@ bool QueuePair::PostReceive(std::uint64_t id, const Region& region,
   if (const int result =
           impl_->qp->context->ops.post_recv(impl_->qp, &request, &bad);
       result != 0) {
+    impl_->device->NoteErrno(result);
     SetError(error, Errno("RDMA post receive", result));
     return false;
   }
@@ -1042,6 +1152,7 @@ bool QueuePair::PostReceive(std::uint64_t id, std::string* error) {
   if (const int result =
           impl_->qp->context->ops.post_recv(impl_->qp, &request, &bad);
       result != 0) {
+    impl_->device->NoteErrno(result);
     SetError(error, Errno("RDMA post receive", result));
     return false;
   }
@@ -1050,8 +1161,8 @@ bool QueuePair::PostReceive(std::uint64_t id, std::string* error) {
 
 namespace {
 
-bool PostSendRequest(ibv_qp* qp, int opcode, std::uint64_t id,
-                     const Region& region, std::size_t offset,
+bool PostSendRequest(Device::Impl& device, ibv_qp* qp, int opcode,
+                     std::uint64_t id, const Region& region, std::size_t offset,
                      std::uint32_t bytes, std::uint64_t remote_address,
                      std::uint32_t remote_key,
                      std::optional<std::uint32_t> immediate,
@@ -1071,6 +1182,7 @@ bool PostSendRequest(ibv_qp* qp, int opcode, std::uint64_t id,
   ibv_send_wr* bad = nullptr;
   if (const int result = qp->context->ops.post_send(qp, &request, &bad);
       result != 0) {
+    device.NoteErrno(result);
     SetError(error, Errno("RDMA post send", result));
     return false;
   }
@@ -1084,8 +1196,9 @@ bool QueuePair::PostSend(std::uint64_t id, const Region& region,
                          std::string* error,
                          std::optional<std::uint32_t> immediate) {
   return PostSendRequest(
-      impl_->qp, immediate.has_value() ? kOpcodeSendWithImmediate : kOpcodeSend,
-      id, region, offset, bytes, 0, 0, immediate, error);
+      *impl_->device, impl_->qp,
+      immediate.has_value() ? kOpcodeSendWithImmediate : kOpcodeSend, id,
+      region, offset, bytes, 0, 0, immediate, error);
 }
 
 bool QueuePair::PostWrite(std::uint64_t id, const Region& region,
@@ -1094,7 +1207,7 @@ bool QueuePair::PostWrite(std::uint64_t id, const Region& region,
                           std::uint32_t remote_key, std::string* error,
                           std::optional<std::uint32_t> immediate) {
   return PostSendRequest(
-      impl_->qp,
+      *impl_->device, impl_->qp,
       immediate.has_value() ? kOpcodeWriteWithImmediate : kOpcodeWrite, id,
       region, offset, bytes, remote_address, remote_key, immediate, error);
 }

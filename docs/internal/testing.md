@@ -69,6 +69,18 @@ configured `rustc` reports for its standard library. The C++
 sanitizer preset does not instrument the Rust library; it uses the development
 profile when configured as Debug.
 
+A port is first proved against a **frozen oracle**, a copy of the C++ it
+replaced, as `src/platform/ffi/rust_bundle/AGENTS.md` describes. Once the port
+has shipped in a release, retire the oracle: delete the frozen copy and its
+comparison loops, and keep what checks the port without it. Generated inputs
+stay, checked against the format's rules in the crate's tests; counts of what
+the oracle saw on them (files accepted, rejections per reason) become fixed
+expected values. Each documented difference becomes an expected-result case.
+C++ caller tests stay thin: the interface, its errors and a few expected
+values. Numeric code whose exact bits matter records the oracle's outputs in
+a fixture before the oracle goes. Name in the pull request what covers each
+deleted assertion.
+
 `png_test` checks expected RGB and RGBA bytes across color types, sample
 depths, transparency, Adam7 interlacing, filters and EXIF orientations, and
 encoder round trips. Its RGBA gamma, sBIT and chunk-precedence values were
@@ -165,18 +177,19 @@ tensors inside the buffer. GGUF files given as arguments must open and are
 timed. It runs in `check-pr`; the crate's Rust tests cover the check order,
 the budget and the C ABI.
 
-`safetensors_header_test` compares the Rust safetensors header reader, through
-`safetensors::Parse`, with frozen copies of the six 0.35.0 C++ parsers it
-replaced in `tests/formats/safetensors/safetensors_reference.hpp`: LoRA, EmbeddingGemma 2,
-Qwen3-ASR, Qwen3-TTS, Qwen-Image and MiniMax H3, whose own JSON number rules
-are rebuilt on the core parser. Headers from a grid of types, shapes and
-offsets, metadata, length fields, the layouts of three tensors and tensors
-without elements among them, every truncation of four files and their
-deterministic mutations must give each loader the tensors its old parser gave. A file the reader rejects that an old
-parser accepted must break one of the stricter rules that loader takes on, which
-the test confirms from the header itself; any other difference fails. Accepted
-headers are checked against the rules independently. It runs in `check-pr`; the
-crate's Rust tests cover each rule, the check order and the C ABI.
+`safetensors_header_test` checks the Rust safetensors header reader through its
+C++ caller, `safetensors::Parse`, with expected results: tensors and metadata in
+header order, the two-step read without a mapping, tensors without elements,
+the names and sizes of all 22 types, and the reason, member and message of
+rejections. Safetensors files given as arguments must open and are timed. It
+runs in `check-pr`. The crate's Rust tests cover each rule, the check order and
+the C ABI. Its conformance test reads 20,517 generated files (a grid of
+headers, every truncation of four files and their deterministic mutations). It
+checks each accepted header against the format's rules with the core JSON
+parser, and that the reader returns its entries and metadata in header order;
+it checks that the fault each rejection names is in the file. The counts of
+accepted files and of each reason are those the frozen copies of the six
+0.35.0 C++ parsers saw before they were retired.
 
 `json_parse_test` checks expected values, number tokens and member order, or
 the message of each of the parser's 21 rejections, through `json::parse`:
@@ -189,6 +202,25 @@ failed once, for a value and for a rejection: its exception must reach the
 caller. It runs in `check-pr`; the crate's Rust tests cover the integer fast
 path, the string scan, the switch to a key set, long mantissas that offset
 large exponents, failed allocations and the C ABI.
+
+`sampling_parity_test` runs the Rust token sampler
+(`src/runtime/sampling/logit_sampler`) through the public sampling API on a
+seeded grid of logit rows, deterministic mutations, configurations and seeds,
+plus whole 151,936-token rows, temperature edges, grammar allocation failures
+and two threads sampling at once. Each API's outcomes (every token,
+probability bit pattern, RNG state, exception type and message) fold in order
+into a count and an FNV-1a digest: 20 digests over 48,276 outcomes. `exp`
+and `log` differ between glibc and the MSVC CRT, so CMake picks
+`tests/runtime/sampling/glibc/` or `msvc/sampling_parity_expected.inc`.
+glibc also picks an FMA or a baseline `exp` and `log` from the CPU, which
+round some results differently, so the glibc file holds a table for each and
+the outcomes must match one of them entirely. The digests were recorded while
+every outcome still matched the frozen copy of the C++ sampler the crate
+replaced, before that copy was retired. An intended numeric change records
+them again with `--record`, and the baseline glibc table with
+`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA`; `--dump FILE` writes every
+outcome, so diffing the dumps of two builds finds the first change. It runs
+in `check-pr`.
 
 `json_schema_test` checks expected results of the Rust JSON Schema compiler
 through its C++ callers: `JsonSchemaRegex` with ICU's sets, the string and
@@ -228,80 +260,94 @@ failure, the call order and the entry points, and `http_client_golden_test`
 covers their downloads. The module flows stay with
 `extension_module_cli_test`.
 
+The four request tests below replaced comparisons with frozen copies of the
+C++ handlers the Rust decoders replaced. Each pins, in
+`tests/serving/api/<test>_expected.inc`, the outcome of each fixed edge body
+and the count of each class of outcome over its seeded bodies: accepted, or
+the status, error code and message. A digest of the seeded bodies' outcomes
+in full, as detailed as an edge body's, pins what an accepted body passes on.
+`tests/serving/api/pinned_outcomes.hpp` holds the shared checks. The outcomes
+were recorded when they matched the frozen copies, before those were retired.
+Run a test with `--record` and `tests/serving/api/record_outcomes.py` to
+record them again after an intended change, and list the changed outcomes in
+the pull request. When only the digest differs, run the test with `--dump` on
+both trees and compare the output to find the body.
+
 `embedding_request_test` checks the Rust embeddings request decoder
 (`src/protocol/embedding_request`) through its C++ caller in
-`src/serving/api/embeddings_api.cpp`, against a frozen copy of the C++ handler
-it replaced (`tests/serving/api/embeddings_api_reference.cpp`). Each body runs on both
-handlers, each with its own service and recording runner, with and without
-checkpoint prompts. The responses (status, reason, body, headers and log
-details) and the inputs and options each runner receives must match. Bodies
-come from a seeded grid over routes, models, input shapes and options, fixed
-edge bodies at each limit, tree mutations and byte edits. The test prints its
-case, acceptance and difference counts and fails on any difference. It runs in
-`check-pr`; the crate's Rust tests cover audio sniffing, media markers, number
-edges, the C ABI and, under a failing allocator, the parse rejection and
-`NO_MEMORY` instead of an abort.
+`src/serving/api/embeddings_api.cpp`, with a recording runner, with and
+without checkpoint prompts. An accepted edge body pins its log line (model,
+inputs, tokens, dimensions, encoding and shape), the first embedding value,
+and the inputs and options the runner received. Bodies come from a seeded
+grid over routes, models, input shapes and options, fixed edge bodies at each
+limit and check order, tree mutations and byte edits. It runs in `check-pr`;
+the crate's Rust tests cover audio sniffing, media markers, number edges, the
+C ABI and, under a failing allocator, the parse rejection and `NO_MEMORY`
+instead of an abort.
 
 `speech_request_test` checks the Rust speech request decoder
 (`src/protocol/speech_request`) through its C++ caller in
-`src/serving/api/audio_tts_api.cpp`, against a frozen copy of the C++ handler it
-replaced (`tests/serving/api/audio_tts_api_reference.cpp`). Each body runs on both
-handlers, through `POST /v1/audio/speech` and `ValidateAudioTtsRequest`, each
-with its own service and recording runner. The settings cover CustomVoice,
-VoiceDesign, Base with presets, a hybrid conditioning, no voices and a preset
-the model cannot take. The responses (status, reason, body, headers, logs and
-streamed bytes) and the whole synthesis request each runner receives must
-match. Bodies come from a seeded grid over every member, with valid bodies
-built for each setting's conditioning, fixed edge bodies at each limit and
-check order, tree mutations and byte edits. The test prints its case and
-acceptance counts per setting and its difference count, and fails on any
-difference. It runs in `check-pr`; the crate's Rust tests cover number and
-size edges, the voice fallback, callback order, the C ABI and, under a failing
+`src/serving/api/audio_tts_api.cpp`, through `POST /v1/audio/speech` and
+`ValidateAudioTtsRequest`, with a recording runner. The settings cover
+CustomVoice, VoiceDesign, Base with presets, a hybrid conditioning, no voices
+and a preset the model cannot take. An accepted edge body pins its log line,
+the bytes written and streamed, and the whole synthesis request the runner
+received; each outcome is pinned per setting. Bodies come from a seeded grid
+over every member, with valid bodies built for each setting's conditioning,
+fixed edge bodies at each limit and check order, tree mutations and byte
+edits. It runs in `check-pr`; the crate's Rust tests cover number and size
+edges, the voice fallback, callback order, the C ABI and, under a failing
 allocator, the parse rejection instead of an abort.
 
 `image_request_test` checks the Rust image request decoder
 (`src/protocol/image_request`) through its C++ callers in
-`src/serving/api/image_api.cpp` and `sdapi.cpp`, against frozen copies of the
-C++ handlers it replaced (`tests/serving/api/image_api_reference.cpp` and
-`tests/serving/api/sdapi_reference.cpp`). Each request runs on both handlers, for
-`/v1/images/generations`, `/v1/images/edits`, `/sdapi/v1/txt2img` and
-`/sdapi/v1/img2img`, each with its own service and recording runner. The
-settings cover every capability with shared adapter file names and a default
-adapter, no capabilities and no adapters, and edits with image to image but no
-guidance. The responses (status, reason, headers and body) and every image
-request each runner receives must match, with floats compared by bit pattern
-and images by size and pixel hash. An accepted request whose seeds differ
-runs again on both handlers, so a drawn seed is compared by its position. Bodies come from seeded valid members per
+`src/serving/api/image_api.cpp` and `sdapi.cpp`, for `/v1/images/generations`,
+`/v1/images/edits`, `/sdapi/v1/txt2img` and `/sdapi/v1/img2img`, with a
+recording runner. The settings cover every capability with shared adapter
+file names and a default adapter, no capabilities and no adapters, and edits
+with image to image but no guidance. An accepted edge case pins the response
+and every image request the runner received, with floats by bit pattern and
+images by size and pixel hash. An accepted request runs again, so a drawn
+seed is pinned by its position. Requests come from seeded valid members per
 setting and seeded mutations (dropped, null, retyped, repeated and bound
 members, size strings, adapter lists and truncation), plus fixed edge cases:
 inline and uploaded images, canvases, non-UTF-8 form fields, and the form's
-image, field and size limits. The test prints its case and acceptance counts
-per endpoint and setting, its difference count and the time per path, and
-fails on any difference. It runs in `check-pr`; the crate's Rust tests cover
-size and number edges, adapter sums, the combined 32-megapixel upload limit,
-the C ABI and, under a failing allocator, rejections instead of an abort.
+image, field and size limits. It runs in `check-pr`; the crate's Rust tests
+cover size and number edges, adapter sums, the combined 32-megapixel upload
+limit, the C ABI and, under a failing allocator, rejections instead of an
+abort.
 
 `video_request_test` checks the Rust video request decoder
 (`src/protocol/video_request`) through `DecodeVideoRequest` in
-`src/serving/api/video_api.cpp`, against a frozen copy of the C++ handler it
-replaced (`tests/serving/api/video_api_reference.cpp`). Both run against one real
-`VideoJobService` with the MiniMax H3 provider and two aliases; the service is
-never ready, and the copy's recording service keeps the request its `Create`
-got, so no job or storage is touched. Rejections must match the copy's
-response (status, reason, headers and body), and accepted requests the job
-request it built, every field and both keyframes' bytes. Bodies come from
-seeded valid members, as JSON and as multipart forms, and seeded mutations
-(dropped, null and retyped members, number edges, unknown `gufo` members,
-preset mismatches, output formats and truncation), plus fixed edge cases:
-non-object bodies, conditioning, keyframe sources, media types, non-UTF-8 form
-fields, the form's field limits, malformed forms and an upload one byte over
-20 MiB. The test prints its case and acceptance counts per encoding and its
-difference count, and fails on any difference; `--timing N` also times the
-two timing bodies of the PR on each path. It exists only when `minimax_h3` is
-selected, as in the default discovery build; it runs in `check-pr`. The
-crate's Rust tests cover media-type trimming, number edges, check order,
-callbacks, the C ABI and, under a failing allocator, rejections instead of an
-abort.
+`src/serving/api/video_api.cpp`, against one real `VideoJobService` with the
+MiniMax H3 provider and two aliases. The service is never ready, so no job or
+storage is touched. An accepted edge case pins the job request it built,
+every field and both keyframes' bytes. Bodies come from seeded valid members,
+as JSON and as multipart forms, and seeded mutations (dropped, null and
+retyped members, number edges, unknown `gufo` members, preset mismatches,
+output formats and truncation), plus fixed edge cases: non-object bodies,
+conditioning, keyframe sources, media types, non-UTF-8 form fields, the
+form's field limits, malformed forms and an upload one byte over 20 MiB.
+`--timing N` also times two large bodies rejected at their last keyframe. It
+exists only when `minimax_h3` is selected, as in the default discovery build;
+it runs in `check-pr`. The crate's Rust tests cover media-type trimming,
+number edges, check order, callbacks, the C ABI and, under a failing
+allocator, rejections instead of an abort.
+
+`video_jobs_scenario_test` runs scenarios on the Rust video job service
+(`src/serving/vision/video_jobs`) with a fixed clock, IDs and runner
+outcomes: admission, lifecycle, runner outcomes, cancellation, expiry,
+recovery, storage faults and the clock. Every result, error, job snapshot
+and stored file goes into a transcript, which must equal the one in
+`tests/serving/vision/video_jobs_expected.inc`. The transcripts were
+recorded when they matched those of the frozen C++ service the Rust one
+replaced, before it was retired. A completed job the C++ service stored,
+kept in `video_jobs_cpp_store.inc`, must still be recovered as that service
+recovered it. Run the test with `--record` and
+`tests/serving/vision/record_transcripts.py` to record the transcripts again
+after an intended change. It exists only when `minimax_h3` is selected and
+runs in `check-pr` on Linux; the crate's Rust tests cover the service with a
+host fake.
 
 `cache_disk_manifest_test` checks the Rust disk manifest codec and CRC-64
 (`src/runtime/cache/cache_manifest`), through `src/runtime/cache/disk.hpp`, with expected
@@ -339,9 +385,10 @@ and deliberately broken-test checks.
 ## Hosted versus local checks
 
 GitHub runs `nix flake check`: formatting, documentation, dependency inventory,
-server-command checks and one CPU build/test derivation. The CPU suite runs the
-`check-pr` selection from [cmake/Checks.cmake](../../cmake/Checks.cmake) with up
-to four CTest slots, and validates a separate lock-mode CLI build. It does not build ROCm, download weights, run H3 qualification or run
+server-command checks and one CPU build/test derivation. The CPU suite runs every
+registered CTest except the `h3-qualification` label, `serving_bench_test` and
+`benchmarks_test` (`checks.benchmarks` runs that one) with up to four CTest
+slots, and validates a separate lock-mode CLI build. It does not build ROCm, download weights, run H3 qualification or run
 whole-tree clang-tidy. Missing-model skips remain visible and are not quality
 passes. The workflow cancels superseded runs and has a 25-minute limit.
 
@@ -394,33 +441,6 @@ Qwen27B also checks exact restoration after cancellation between layers.
 Use the [HTTP continuation check](server.md#hip-execution)
 for cancellation, thinking controls and disk restart.
 
-## CLI parity goldens
-
-`cli_parity_test` replays recorded invocations of every clap command line
-(`prompt`, `chat`, `bench`, `eval`, `video`, `transcribe`, `speak`, `decide`,
-`probe`, `diagnose`, `serve` and each `serve` modality). It compares exit codes,
-stdout and stderr byte for byte. The probes cover help routing, help after
-other arguments, every option spelling, missing values, unknown options,
-integer and float widths and a value conversion corpus. Each probe runs in
-empty working, model, extension and home directories and ends with two unknown
-options, so parsing fails before any model loads. The test runs in `check-pr`
-on Linux only.
-
-The goldens live in `tests/fixtures/cli_parity/`: one help text per parser and
-one case per line in `cases.jsonl`. The probes come from each parser's
-`--help`, so an option missing from the help is not probed; `eval`,
-`transcribe` and `serve` build their help from a second option table. The
-`Provider options` block is removed from every reply, so the same goldens pass
-on every extension selection and on HIP builds.
-
-Any mismatch prints the help diff or the expected and actual replies. When the
-change is intended, re-record from a `cpu-test` build and review the fixture
-diff:
-
-```sh
-python3 tests/cli/cli_parity.py --record build/cpu-test/gufo tests/fixtures/cli_parity
-```
-
 ## NPU device checks
 
 The dev shell carries the IRON toolchain (`.#iron`: mlir-aie and Peano) and
@@ -451,6 +471,9 @@ three rules under `src/`, with exceptions recorded in
 - A source over 3,000 lines must not grow, and a new one must not cross the
   limit. Existing large files are capped at their length; `src/models/` is
   exempt.
+
+`checks.yml` runs the script before anything else, so a pull request that
+breaks a rule fails in seconds rather than after the CPU build.
 
 A moved file fails at its new path until its entry in the baseline names it.
 After files shrink, merge or disappear, run
@@ -594,3 +617,72 @@ throughput separately. Run baseline and candidate close together; add
 repetitions only when noise or a suspected regression requires them.
 Record hardware/software identities and the exact timed scope. Use
 [profiling tools](performance.md) to explain a gain before retaining it.
+
+## Benchmark freshness gate
+
+The `PR title` workflow runs
+[`tools/ci/check-benchmarks-fresh.py`](../../tools/ci/check-benchmarks-fresh.py)
+on every pull request. Only the release pull request (release-please's
+`release-please--*` branch) must pass it: there it runs with `--release` over
+everything since the previous `v*` tag, whatever the title. On other pull
+requests it runs with `--advisory`: it writes the same summary for pull
+requests titled `perf`, and for `feat` pull requests that change a kernel file
+from
+[`tools/ci/benchmark-kernel-paths.json`](../../tools/ci/benchmark-kernel-paths.json),
+but never fails. A missing re-measurement then blocks the release instead of
+the change.
+Changes to `docs/`, `.github/`, `tools/ci/`, tests, Markdown and a model's
+`functional/`, `reference/` and `tools/` directories under `src/models/<model>/`
+are never measured; `gufo.benchmarks.CODE_PATHSPEC` defines that list once.
+
+- **Direct models**: a changed file matches the model's `model.sources` in
+  `docs/internal/models/<model>/benchmarks.json`. They must be fresh. A changed
+  file under `src/models/<dir>/` that no model claims fails until a
+  `benchmarks.json` covers it.
+- **Advisory models**: models whose own sources lie in a changed component are
+  listed; models that only include one (the include graph of
+  `tools/ci/review-risk.py`) are counted.
+- **Fresh run**: a `gufo` run new to the model's `benchmarks.json` (a new id,
+  or an existing id with a new version or patch-id) whose `patch_id` is the
+  pull request's code patch-id, or whose clean `version` is a commit of the
+  pull request with no later commit changing measured code. A merge of main
+  counts only where a file differs from every parent, so merging main keeps
+  the run fresh; a run measured at a merge counts.
+- **Fresh model**: its fresh runs, together, hold a result at every measured
+  point of its highlights (the headline curves and cells the category profile
+  derives, which the website shows) at depths up to 131,072
+  (`GATE_MAX_DEPTH`). Deeper canonical depths, up to the model's
+  `max_context`, are measured in campaigns and releases, not per pull request.
+  A model with none measured needs a result
+  of a fresh run in one of
+  its profile's required suites (`R` or `R-<variant>`). A fresh run of an
+  unrelated suite, such as `loading` alone, does not make the model fresh; the
+  summary lists the points still missing. A fresh run on any platform (Strix
+  Halo, Gorgon Halo, ...) counts, and the summary names the run's platform.
+
+The **code patch-id** hashes the diff from the merge base to the measured code
+with pinned diff options, so user Git config does not change it. model-bench
+records it for the working copy it measured, uncommitted and untracked
+unignored files included, so a dirty measurement still matches the commit that
+later holds the same content; the `version` rule rejects dirty runs. Committing
+only the results keeps the run fresh. A rebase keeps the id unless main changed
+lines within 3 lines of the pull request's hunks; then re-measure. A rebase
+also rewrites the measured commit, so the `version` rule no longer applies
+after it; merging main instead keeps a `version` run fresh.
+
+```sh
+# The id model-bench records (working copy) and the one the gate computes (HEAD)
+python3 tools/ci/check-benchmarks-fresh.py --print-patch-id --base origin/main
+python3 tools/ci/check-benchmarks-fresh.py --print-patch-id --base origin/main --head HEAD
+# The gate itself
+python3 tools/ci/check-benchmarks-fresh.py --base origin/main --head HEAD \
+  --title "perf(qwen38_flash_next): faster decode" --labels '[]'
+```
+
+Models with a workload spec (`artifacts/bench.json`) re-measure with
+`model-bench.py --model <model> run --target gufo`; the others, LLMs without
+one included, record results from their own tool with
+`model-bench.py --model <model> record --input <file>`. When a change cannot
+move a direct model's numbers, add the label `benchmarks-not-affected` and give
+the reason in the pull request body. The label does not skip an unreadable
+`benchmarks.json` or one without `model.sources`.

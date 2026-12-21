@@ -8,7 +8,7 @@ build target for development. The part is chosen at configure time with
 `-DCMAKE_HIP_ARCHITECTURES`; the default is `gfx1151`, and the Nix package
 builds both. CMake owns
 compiler flags, dependencies and installation; Nix supplies the pinned toolchain.
-Linux source-build prerequisites are in [docs/install.md](docs/install.md#build-from-source).
+Linux source-build prerequisites are in [docs/install/source.md](docs/install/source.md).
 
 ```sh
 nix build                              # development package, all discovered extensions
@@ -24,6 +24,13 @@ cmake --build --preset release --parallel 4
 ```
 
 Stage only task-owned paths before Nix builds; flakes include tracked files.
+CI build time depends on compiler cache hits. Keep compile commands identical
+from run to run: revision, version, dates and per-run paths stay out of
+compile options and widely included headers. Compile HIP through
+`cmake/hip_ccache_device.py`. After changing compile options, toolchain or cache
+setup, compare the job log's `ccache --show-stats` (hits and "Uncacheable
+calls") with `main`'s before merging; see
+[docs/internal/ci.md](docs/internal/ci.md).
 Measure performance with `result/bin/gufo` or `build/release/gufo`. Preserve
 compiler/dependency versions when comparing results.
 

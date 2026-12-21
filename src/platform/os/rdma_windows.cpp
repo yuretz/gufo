@@ -25,6 +25,10 @@ bool Available(std::string* error) {
   return Unavailable(error);
 }
 
+std::vector<int> InterruptCpus() {
+  return {};
+}
+
 bool ListDevices(std::vector<DeviceInfo>* devices, std::string* error) {
   devices->clear();
   return Unavailable(error);
@@ -65,6 +69,10 @@ LinkLayer Device::link_layer() const noexcept {
 
 bool Device::CheckEvents(std::string* error) {
   return Unavailable(error);
+}
+
+bool Device::LinkStopped() const noexcept {
+  return false;
 }
 
 std::unique_ptr<Device> Device::Open(const std::string&, std::uint8_t, int,

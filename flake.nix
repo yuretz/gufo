@@ -16,6 +16,12 @@
       url = "github:0xShug0/audio.cpp";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # thunderbolt-ibverbs, the USB4 RDMA driver of a two-machine pair, with
+    # its H2H tool and thunderbolt patches; used by nixosModules.usb4-rdma.
+    donnerkeule = {
+      url = "github:gufo-org/donnerkeule";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   # Prebuilt outputs that cache.nixos.org lacks (patched ROCr, gufo, the
@@ -28,7 +34,7 @@
   };
 
   outputs =
-    { self, nixpkgs, nixpkgs-rocm10, audio-cpp, rust-overlay }:
+    { self, nixpkgs, nixpkgs-rocm10, audio-cpp, rust-overlay, donnerkeule }:
     let
       # Strix Halo is a Linux x86-64-only target (see README non-goals).
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" ];
@@ -152,6 +158,9 @@
             {
               directories ? [ ],
               files ? [ ],
+              # Regular expressions over relative paths; a pattern names its
+              # parent directories too.
+              patterns ? [ ],
             }:
             pkgsSys.lib.cleanSourceWith {
               src = ./.;
@@ -171,7 +180,8 @@
                   relativePath == directory
                   || pkgsSys.lib.hasPrefix "${directory}/" relativePath
                   || pkgsSys.lib.hasPrefix "${relativePath}/" directory
-                ) directories;
+                ) directories
+                || builtins.any (pattern: builtins.match pattern relativePath != null) patterns;
             };
 
           formatSource = mkFilteredSource {
@@ -223,9 +233,27 @@
               "AGENTS.md"
               "docs/internal/releasing.md"
               "docs/models/README.md"
+              "README.md"
               "tools/prof/prof.py"
               "tools/bench/speculative-corpus.py"
             ];
+            # The README memory column the infrastructure generator checks
+            # comes from each model's benchmarks.json.
+            patterns = [ "docs(/internal(/models(/[^/]+(/benchmarks\\.json)?)?)?)?" ];
+          };
+
+          benchmarksSource = mkFilteredSource {
+            directories = [
+              "docs/internal/models"
+              "schemas"
+              "tools/gufo"
+            ];
+            files = [
+              "tests/tools/benchmarks_test.py"
+              "tools/ci/check-benchmarks.py"
+            ];
+            # The extension manifests name each model's published drafter.
+            patterns = [ "src(/models(/[^/]+(/extension\\.json)?)?)?" ];
           };
 
           h3ManifestSource = mkFilteredSource {
@@ -268,9 +296,9 @@
             ];
           };
 
-          cargoSetup = import ./.devops/nix/rust-cargo.nix {
+          cargoSetup = (import ./.devops/nix/rust-cargo.nix {
             inherit (pkgsSys) lib rustPlatform;
-          };
+          }).setup;
 
           # sccache's local storage supports one server. Build in a private
           # snapshot, then publish immutable entries atomically with rsync.
@@ -379,11 +407,11 @@
               pkgsSys.pkg-config
               pkgsSys.python3
               pkgsSys.findutils
-              pkgsSys.icu
+              gufoPackages.${system}.icu
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
-              pkgsSys.ffmpeg-headless
+              gufoPackages.${system}.ffmpeg
               pkgsSys.openssl
             ];
             src = staticAnalysisSource;
@@ -448,6 +476,17 @@
             echo "PASS: Documentation check clean" > $out/result.txt
           '';
 
+          benchmarksCheck = pkgsSys.runCommand "check-benchmarks" {
+            nativeBuildInputs = [ pkgsSys.python3 pkgsSys.git ];
+            src = benchmarksSource;
+          } ''
+            cd "$src"
+            mkdir -p $out
+            python3 tools/ci/check-benchmarks.py --root "$src"
+            HOME=$TMPDIR python3 -B tests/tools/benchmarks_test.py
+            echo "PASS: Benchmark results valid and rendered" > $out/result.txt
+          '';
+
           h3ManifestCheck = pkgsSys.runCommand "check-h3-manifest" {
             nativeBuildInputs = [ pkgsSys.python3 ];
             src = h3ManifestSource;
@@ -502,12 +541,14 @@
               pkgsSys.pkg-config
               # Registry installs in the extension module CLI test.
               pkgsSys.git
-              (pkgsSys.python3.withPackages (ps: [ ps.jsonschema ps.numpy ]))
-              pkgsSys.icu
+              # httpx and openai: functional_harness_test imports the
+              # functional suites' client modules.
+              (pkgsSys.python3.withPackages (ps: [ ps.httpx ps.jsonschema ps.numpy ps.openai ]))
+              gufoPackages.${system}.icu
               pkgsSys.libwebp
               pkgsSys.libopus
               rustToolchain
-              pkgsSys.ffmpeg-headless
+              gufoPackages.${system}.ffmpeg
               pkgsSys.openssl
               # Headers for platform_rdma_abi_test, which checks the RDMA
               # leaf's transcribed libibverbs ABI; nothing links it.
@@ -552,8 +593,11 @@
           '' + pkgsSys.lib.optionalString (!compileOnly) ''
             test_jobs="$NIX_BUILD_CORES"
             if [[ "$test_jobs" -eq 0 || "$test_jobs" -gt 4 ]]; then test_jobs=4; fi
+            # benchmarks_test reads every model's results under docs/, which
+            # this source leaves out so that doc edits do not rebuild the tests;
+            # checks.benchmarks runs it on those files.
             ctest --output-on-failure --parallel "$test_jobs" --timeout 120 \
-              --label-exclude h3-qualification --exclude-regex '^serving_bench_test$'
+              --label-exclude h3-qualification --exclude-regex '^(serving_bench_test|benchmarks_test)$'
 
             # Build the real CPU lock-mode executable, using the same source
             # and toolchain. This does not replace shipped HIP qualification.
@@ -741,6 +785,7 @@
           static-analysis = staticAnalysisCheck;
           dependency-inventory = dependencyInventoryCheck;
           docs = docsCheck;
+          benchmarks = benchmarksCheck;
           h3-manifest = h3ManifestCheck;
           h3-quality = h3QualityCheck;
           h3-ml-quality = h3MlQualityCheck;
@@ -761,11 +806,24 @@
             '';
           mk-serve = mkServeCheck;
           mk-serve-nixos = mkServeNixosCheck;
+          # Evaluates hosts importing the module and builds its scripts
+          # (shellcheck); no kernel is built.
+          usb4-rdma =
+            let
+              scripts = import ./.devops/nix/usb4-rdma/tests.nix {
+                pkgs = pkgsSys;
+                module = self.nixosModules.usb4-rdma;
+              };
+            in
+            pkgsSys.runCommand "check-usb4-rdma" { } ''
+              printf '%s\n' ${pkgsSys.lib.escapeShellArgs scripts} > $out
+            '';
         }
       );
     in
     {
       nixosModules.model-sync = import ./.devops/nix/model-sync-module.nix { inherit self; };
+      nixosModules.usb4-rdma = import ./.devops/nix/usb4-rdma/module.nix { inherit donnerkeule; };
       lib = {
         inherit releaseVersion revision;
         mkModelSync =
@@ -867,6 +925,8 @@
           iron = gufoPackages.${system}.iron;
           # The Loom runtime the loom extension loads.
           loom-runtime = gufoPackages.${system}.loom-runtime;
+          # The FFmpeg the Gufo package runs (.devops/nix/ffmpeg.nix).
+          ffmpeg = gufoPackages.${system}.ffmpeg;
         }
       );
 

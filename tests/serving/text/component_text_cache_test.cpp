@@ -26,6 +26,7 @@
 #include <utility>
 
 #include "src/platform/crypto/sha256.hpp"
+#include "src/runtime/cache/checkpoint_events.hpp"
 #include "src/runtime/cache/disk.hpp"
 #include "src/runtime/cache/prefix_index.hpp"
 #include "src/runtime/cache/retention.hpp"
@@ -65,6 +66,10 @@ using namespace gufo::server;
 using namespace gufo::cache::testing;
 namespace {
 
+// Bounds a wait for a disk write to finish. It guards a hang only: a write
+// publishes after one syncfs, which waits for every dirty page on the
+// filesystem, other processes' included, and can take seconds under load.
+constexpr std::chrono::seconds kDiskWriteHang{120};
 struct State final : TextRunnerState {
   FakeAdapter& adapter;
   cache::Slot& slot;
@@ -2785,6 +2790,74 @@ void RestartAndCorruption() {
   }
   std::filesystem::remove_all(directory);
 }
+// --cache-events: a write-through checkpoint has one content id in RAM and
+// on disk, the disk tier's ids survive a restart (the key lives in the
+// directory), and a restore recaptured into RAM gets the disk copy's id
+// again although its CheckpointId is new.
+void CacheEventsFollowBothTiersAcrossRestart() {
+  const TemporaryDirectory temp("gufo-cache-events-test");
+  const std::filesystem::path directory = temp.path();
+  const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                        .capacity_bytes = 1 << 20,
+                                        .staging_capacity_bytes = 7};
+  const std::vector<TextRunnerToken> prompt{10, 11, 12, 13, 14, 15, 16, 17, 18};
+  using IdSet = std::set<cache::ContentId>;
+  const auto stored = [](const cache::CheckpointEventLog& log,
+                         cache::CheckpointTier tier) {
+    IdSet ids;
+    for (const auto& event : log.Since(0, SIZE_MAX).events)
+      if (event.kind == cache::CheckpointEventKind::kStored &&
+          event.tier == tier)
+        ids.insert(event.id);
+    return ids;
+  };
+  const auto overlap = [](const IdSet& a, const IdSet& b) {
+    return std::ranges::any_of(a,
+                               [&](const auto& id) { return b.contains(id); });
+  };
+  IdSet first_disk;
+  {
+    auto log = std::make_shared<cache::CheckpointEventLog>();
+    cache::CheckpointEventLog::SetActive(log);
+    {
+      auto runner = std::make_shared<Runner>();
+      TextRunnerPool pool(runner, 1, disk);
+      auto first = pool.Acquire(prompt);
+      Prefill(first);
+      (void)Generate(first);
+      (void)first.Commit();
+    }
+    cache::CheckpointEventLog::SetActive(nullptr);
+    first_disk = stored(*log, cache::CheckpointTier::kDisk);
+    assert(!first_disk.empty());
+    assert(overlap(stored(*log, cache::CheckpointTier::kRam), first_disk));
+    // The cache went away: one CacheCleared, nothing listed.
+    const auto events = log->Since(0, SIZE_MAX).events;
+    assert(events.back().kind == cache::CheckpointEventKind::kCleared);
+    assert(log->List().entries.empty());
+  }
+  assert(std::filesystem::file_size(directory / "cache-events.key") == 32);
+  auto log = std::make_shared<cache::CheckpointEventLog>();
+  cache::CheckpointEventLog::SetActive(log);
+  {
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    // Recovery lists the disk tier under the same ids.
+    IdSet recovered;
+    for (const auto& entry : log->List().entries) {
+      assert(entry.tier == cache::CheckpointTier::kDisk);
+      recovered.insert(entry.id);
+    }
+    assert(recovered == first_disk);
+    auto retry = pool.Acquire(prompt);
+    assert(retry.cache_disk_hit());
+    (void)Generate(retry);
+    (void)retry.Commit();
+    assert(overlap(stored(*log, cache::CheckpointTier::kRam), first_disk));
+  }
+  cache::CheckpointEventLog::SetActive(nullptr);
+  std::filesystem::remove_all(directory);
+}
 void FailedCaptureKeepsPublishedBoundary() {
   auto runner = std::make_shared<Runner>();
   ComponentTextCache cache(runner, 1, 1 << 22, {});
@@ -3351,8 +3424,7 @@ void DiskMetadataAllowanceRetiresOlderConversations() {
           lease.reset();
           std::unique_lock lock(published_mutex);
           const bool done = published_changed.wait_for(
-              lock, std::chrono::seconds(10),
-              [&] { return publications > expected; });
+              lock, kDiskWriteHang, [&] { return publications > expected; });
           assert(done);
           expected = publications;
         }
@@ -4228,8 +4300,9 @@ void PublishedResidentCheckpointKeepsDiskStep() {
     lease->Invalidate();
     // Invalidation releases the execution slot so the idle queue can publish.
     // Wait for completion rather than guessing when a created file is attached.
-    for (int i = 0; i < 500 && lease->Metrics().persistence->completed == 0;
-         ++i)
+    const auto deadline = std::chrono::steady_clock::now() + kDiskWriteHang;
+    while (lease->Metrics().persistence->completed == 0 &&
+           std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     assert(lease->Metrics().persistence->completed == 1);
   }
@@ -4284,6 +4357,55 @@ void NearTailDiskBranchSurvivesRestart() {
     assert(Generate(cold) == token);
   }
   std::filesystem::remove_all(directory);
+}
+// A branch diverging at its own stable boundary shares the prompt target
+// itself. Within the disk step of an earlier checkpoint, that learned branch
+// point is still written, so a later branch restores it after a restart.
+void SharedStableTargetIsWrittenDespiteDiskStep() {
+  for (const bool in_pass : {false, true}) {
+    const TemporaryDirectory temp("gufo-component-shared-target-test");
+    const std::filesystem::path directory = temp.path();
+    const TextRunnerDiskCacheOptions disk{.directory = directory.string(),
+                                          .capacity_bytes = 1 << 24,
+                                          .staging_capacity_bytes = 7,
+                                          .min_checkpoint_step_tokens = 2048};
+    std::vector<TextRunnerToken> seed(3200);
+    std::iota(seed.begin(), seed.end(), 10);
+    constexpr std::size_t kStable = 1600;
+    const auto branch = [&](TextRunnerToken tail) {
+      auto prompt =
+          std::vector<TextRunnerToken>(seed.begin(), seed.begin() + kStable);
+      prompt.resize(kStable + 100, tail);
+      return prompt;
+    };
+    {
+      auto runner = std::make_shared<Runner>();
+      runner->in_pass = in_pass;
+      runner->max_in_pass_tail = std::numeric_limits<std::size_t>::max();
+      TextRunnerPool pool(runner, 1, disk);
+      auto first = pool.Acquire({seed.begin(), seed.begin() + 1000});
+      Prefill(first);
+      (void)Generate(first);
+      (void)first.Commit();
+      auto whole = pool.Acquire(seed);
+      Prefill(whole);
+      (void)Generate(whole);
+      (void)whole.Commit();
+      auto fork = pool.Acquire(branch(9999), sampling::SamplingConfig{}, {}, {},
+                               true, kStable);
+      assert(fork.cached_prompt_tokens() == 1000);
+      Prefill(fork);
+      (void)Generate(fork);
+      (void)fork.Commit();
+    }
+    auto runner = std::make_shared<Runner>();
+    TextRunnerPool pool(runner, 1, disk);
+    auto restored = pool.Acquire(branch(8888));
+    assert(restored.cache_disk_hit());
+    assert(restored.cached_prompt_tokens() == kStable &&
+           "the shared stable boundary was refused by the disk step");
+    restored.Invalidate();
+  }
 }
 void UnbackedDeepRowsSurviveDiskRestart() {
   struct Gate {
@@ -4357,8 +4479,7 @@ void UnbackedDeepRowsSurviveDiskRestart() {
     assert(tracked && tracked->Gain() == 0);
     assert(!cache.PendingPublication(prompt, {}));
     runner->gate->release.release();
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto deadline = std::chrono::steady_clock::now() + kDiskWriteHang;
     while (cache.PendingPublication(prompt, {}, pending->checkpoint_id) &&
            std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -5831,10 +5952,17 @@ void StockChargesMeetAFixedBudget() {
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__) && \
     _GLIBCXX_USE_CXX11_ABI && !defined(_GLIBCXX_DEBUG) &&                \
     __SIZEOF_POINTER__ == 8
-  assert(runner->ledger->Snapshot().ram_bytes == 69'555);
-  pressure =
-      runner->ledger->Reserve(cache::ResourceCategory::kMetadata, 4'121'316)
-          .Convert();
+  // Fill the ledger to the same edge of the budget whatever the stock
+  // charges come to. They depend on the device: on gfx1151 the cache
+  // identity carries no device_arch line (cache::WithDeviceArch), which saves
+  // 60 bytes against a CPU build or another GPU. Any other figure means the
+  // stock charges grew.
+  constexpr std::uint64_t kCharged = 4'190'871;
+  const auto stock = runner->ledger->Snapshot().ram_bytes;
+  assert(stock == 69'563 || stock == 69'503);
+  pressure = runner->ledger
+                 ->Reserve(cache::ResourceCategory::kMetadata, kCharged - stock)
+                 .Convert();
 #endif
   (void)lease->Commit({}, {}, frontier);
   pressure = {};
@@ -6303,6 +6431,18 @@ void IndivisibleInputsAreNotSplit() {
     request.Invalidate();
   }
 }
+// Waits until the disk writer has completed every queued or active write
+// and released its job, however long its syncs take (kDiskWriteHang).
+bool DiskWritesSettle(const ComponentTextCache& cache) {
+  const auto writing = [&] {
+    const auto stats = cache.PersistenceStats();
+    return stats && stats->pending != 0;
+  };
+  const auto deadline = std::chrono::steady_clock::now() + kDiskWriteHang;
+  while (writing() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  return !writing();
+}
 // Shared session state (#715): reclaiming state never fails a disk write
 // that reads a session's rows in place. Its rows stay mapped below the
 // write, and its frontier is dropped only after the write publishes, so
@@ -6429,17 +6569,11 @@ void SharedStateReclaimWaitsForDiskWrites() {
     assert(cache.PendingPublication(prompt, {}, pending->checkpoint_id));
 
     // Once the write has published, the frontier goes too when the whole
-    // budget is asked for.
+    // budget is asked for. Wait for the write itself, not a fixed time.
     runner->gate->release.release();
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    bool reclaimed = false;
-    while (!(reclaimed =
-                 cache.ReclaimState(7 * kPage, other, nullptr,
-                                    ComponentTextCache::kStateWriteWait)) &&
-           std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    assert(reclaimed);
+    assert(DiskWritesSettle(cache));
+    assert(cache.ReclaimState(7 * kPage, other, nullptr,
+                              ComponentTextCache::kStateWriteWait));
     assert(!cache.PendingPublication(prompt, {}, pending->checkpoint_id));
     assert(account->charged_bytes() == 0 && account->mapped_bytes() == 0);
     assert(ledger.ChargeableBytes() == 7 * kPage);
@@ -6785,8 +6919,7 @@ void OverBudgetCaptureReclaimsForItsMetadata() {
           {}, {}, std::vector<TextRunnerToken>(tokens.begin(), tokens.end()));
       const auto ids = lease->Metrics().captured_checkpoint_ids;
       assert(ids.size() == 1);
-      const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      const auto deadline = std::chrono::steady_clock::now() + kDiskWriteHang;
       const auto pending = [&] {
         return (persist && cache.PendingPublication(tokens, nullptr, ids[0])) ||
                runner->ledger->Snapshot().persistence_pinned_bytes != 0;
@@ -6835,8 +6968,7 @@ void OverBudgetCaptureReclaimsForItsMetadata() {
 void AwaitTurnWrites(TextRunnerPool& pool, const Runner& runner,
                      std::span<const TextRunnerToken> executed,
                      std::span<const std::uint64_t> captured) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto deadline = std::chrono::steady_clock::now() + kDiskWriteHang;
   const auto pending = [&] {
     for (const auto id : captured)
       if (pool.PendingPublication(executed, nullptr, id))
@@ -7687,12 +7819,13 @@ void UnjoinedWriteStaysUntracked() {
       Logger::Info("cache", "unjoined-write-released");
       runner->ledger->FailAfter(cache::LedgerStep::kReserve, n);
       (void)runner->Hold(false);
-      const auto deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(10);
-      while (runner->ledger->Snapshot().persistence_pinned_bytes != 0 &&
-             std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      // Both writes complete under the refusal. The adapted one pins nothing,
+      // so no pinned bytes does not mean it is done: its completion joins the
+      // partition and retires the stock checkpoint, and its job releases
+      // metadata after that. Measured before then, the ledger races it.
+      const bool settled = DiskWritesSettle(cache);
       runner->ledger->ClearFaults();
+      assert(settled);
       assert(runner->ledger->Snapshot().persistence_pinned_bytes == 0);
       // Registering the partition charges metadata; joining it again does not.
       const auto charged = [&] {
@@ -8113,7 +8246,7 @@ void InPlaceWriteWaitsForOtherConversations() {
           (void)runner->Hold(false);
           {
             std::unique_lock lock(mutex);
-            assert(changed.wait_for(lock, std::chrono::seconds(10),
+            assert(changed.wait_for(lock, kDiskWriteHang,
                                     [&] { return published; }));
           }
           release.request_stop();
@@ -8186,6 +8319,70 @@ void RamBudgetBelowContextWarns() {
         " covered_tokens=" + std::to_string(kContext - 1) +
         " context_tokens=" + std::to_string(kContext) + " bytes_per_token=" +
         std::to_string(per_token) + " needed_bytes=" + std::to_string(needed)));
+  }
+}
+// A limit from outside the host (a TP2 rank 1's ceiling) bounds an automatic
+// RAM size once the slots exist: the cache commits within it and logs it. It
+// is not asked for an explicit size, and a limit that leaves no grant refuses
+// the load naming the peer, not the host reserve.
+void AutomaticRamLimitBoundsTheGrant() {
+  class CommitRunner final : public Runner {
+  public:
+    mutable std::size_t committed{};
+    std::unique_ptr<ComponentCacheResources> CreateComponentCacheResources(
+        cache::ResourceLedger& ledger, std::size_t ram) const override {
+      auto resources = Runner::CreateComponentCacheResources(ledger, ram);
+      resources->commit_backing = [this](std::size_t bytes) {
+        committed = bytes;
+      };
+      return resources;
+    }
+  };
+  constexpr std::size_t kAutomatic = 1 << 22, kLimit = 3 << 20;
+  {
+    auto runner = std::make_shared<CommitRunner>();
+    std::size_t asked = 0;
+    std::size_t budget = 0;
+    const auto log = CaptureCacheLog([&] {
+      ComponentTextCache cache(runner, 1, kAutomatic, std::nullopt, true,
+                               kAutomatic, true, {}, [&] {
+                                 ++asked;
+                                 return kLimit;
+                               });
+      budget = cache.ram_budget();
+    });
+    Expect(asked == 1, "an automatic size asks the limit once");
+    Expect(budget != 0 && budget <= kLimit && runner->committed == budget,
+           "the automatic grant stays within the limit");
+    Expect(
+        LogLines(log, "event=ram_cache_limited").size() == 1 &&
+            LogLines(log, " limit_bytes=" + std::to_string(kLimit)).size() == 1,
+        "the bound is logged");
+  }
+  {
+    auto runner = std::make_shared<CommitRunner>();
+    std::size_t asked = 0;
+    ComponentTextCache cache(runner, 1, kAutomatic, std::nullopt, false,
+                             kAutomatic, true, {}, [&] {
+                               ++asked;
+                               return std::size_t{1};
+                             });
+    Expect(asked == 0 && cache.ram_budget() > kLimit,
+           "an explicit size does not ask the limit");
+  }
+  {
+    auto runner = std::make_shared<CommitRunner>();
+    std::string message;
+    try {
+      ComponentTextCache cache(runner, 1, kAutomatic, std::nullopt, true,
+                               kAutomatic, true, {},
+                               [] { return std::size_t{0}; });
+    } catch (const std::runtime_error& error) {
+      message = error.what();
+    }
+    Expect(message.starts_with("the TP peer can hold 0 bytes") &&
+               message.find("host reserve") == std::string::npos,
+           "a limit with no room refuses the load naming the peer: " + message);
   }
 }
 // Continuing a live frontier that already holds over half of the shared state
@@ -8565,6 +8762,7 @@ int main() {
   EditBoundariesSurviveActualBackingPressure();
   ReusedConversationOutlivesOneUseRequests();
   RestartAndCorruption();
+  CacheEventsFollowBothTiersAcrossRestart();
   FailedCaptureKeepsPublishedBoundary();
   BackingPressureKeepsSharedPrefix();
   BackingPressureKeepsSharedPrefix(true);
@@ -8591,6 +8789,7 @@ int main() {
   DiskDirectoryHasOneOwner();
   GridDoesNotSuppressFirstDiskPrompt();
   NearTailDiskBranchSurvivesRestart();
+  SharedStableTargetIsWrittenDespiteDiskStep();
   UnbackedDeepRowsSurviveDiskRestart();
   // Without private state is the shape of a model with only attention.
   for (const bool private_state : {true, false}) {
@@ -8613,6 +8812,7 @@ int main() {
   ForeignWriteWaitsAsAnotherConversation();
   UnjoinedWriteStaysUntracked();
   RamBudgetBelowContextWarns();
+  AutomaticRamLimitBoundsTheGrant();
   RamCacheOffCommitsNoBackingAndKeepsLiveFrontiers();
   RetokenizedAnswerContinuesTheLiveFrontier();
   RetokenizedAnswerMovesLaterImages();

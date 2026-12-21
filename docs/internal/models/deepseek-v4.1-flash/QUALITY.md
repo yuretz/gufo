@@ -86,7 +86,15 @@ Measured on ISTA-DASLab's `IQ1_M` build during development.
   exactly, and the head logits agree to cosine 0.9995-0.9998.
 - **Kernels.** `deepseek41flash.attention` checks the attention kernels
   against FP64 (≤ 7e-7 relative); `hc_state_pass` and `mmq_typed` check the
-  fused HC, router and `Q8_0` kernels bit for bit against their unfused forms.
+  fused HC, router and `Q8_0` kernels bit for bit against their unfused forms;
+  the router at 1, 2, 3, 4, 5, 8, 13, 16 and 32 tokens. With the preloaded
+  multi-token router, one host's greedy DSpark set (12 prompts) and its
+  sampled set (seeded, logprobs, 8K and 20K histories, 15 requests) keep the
+  previous build's hashes, as they do with prefill attention at six waves per
+  SIMD and the indexer scores at ten.
+  On the TP2 pair the three changes together keep the 12 AR and DSpark
+  replies and all 15 sampled hashes, equal to one host's, in each of two
+  servers per build.
 
 ## TP2 exactness
 
@@ -110,12 +118,52 @@ gate. Measured December 15-16, 2026 with `UD-Q2_K_XL`, greedy:
   gathers in flight byte for byte; `mmq_typed` checks the routed kernel at both
   tile widths against its reference.
 
-Under TP the drafter proposes greedy blocks also for sampled requests, since
-the rank without the drafter has no proposal distributions to verify sampled
-drafts against. The target still draws every row with the request's sampler,
-so the output keeps its distribution, but a seeded sampled request can differ
-from one host, where DSpark verifies sampled drafts against their
-distributions and consumes the draws differently.
+**Sampled DSpark.** Only the rank holding the drafter has a sampled block's
+proposal distributions, so that rank verifies the block exactly as one host
+does: it drafts with the request's sampler, accepts or corrects each row
+against the target row (p/q acceptance, residual draw) and draws the token
+after the accepted prefix, consuming the same draws in the same order. It
+then sends the other rank the outcome (`ds41_tp_outcome` in
+`runtime/tp_dspark.h`: accepted rows, the next token, the draft-argmax count
+and the RNG state, 32 bytes), and that rank records the same tokens, with
+logprobs from its own identical target rows, and takes the RNG state. A
+sampled block's share (`ds41_tp_block`) also carries the RNG state after
+drafting, so a cycle that verifies no drafts draws its token on both ranks
+alike. A failure on the drafting rank travels in the outcome with its
+message; a constraint's runtime failure is raised as such on both ranks.
+Greedy blocks keep their 24-byte share and send no outcome.
+
+Measured December 16, 2026: nine
+seeded sampled requests (four prompts × temperatures 0.6-1.0 with top-p 0.95
+or top-k 40, one prompt with two more seeds, one with logprobs), two seeded
+long prompts (8,192 and 20,000 tokens, top-p 0.95) and four greedy prompts
+gave identical text, logprobs and draft counts (rounds, drafted, accepted) on
+one host and on the pair, on every run: three pair runs with the drafter on
+rank 0 and one with it on rank 1, where rank 0 adopts and serves the tokens.
+Greedy hashes equal `main` on the pair and on one host.
+
+**Prefill and link changes, December 17, 2026.** The grid checkpoints kept to
+pass ends, the routed mid gather in parts of the expert-sorted rows and the
+rank processes kept off the link's interrupt CPUs change no arithmetic: the
+ranged routed launches run the same tiles with the same products as one
+launch, and one host calls the unranged entry point. On the pair with all
+three, the 12 greedy prompts (plain and DSpark) give the one-host hashes
+`d2d57e22`, `f15c5e48`, `c01e052b`, `e86c6721`, ... `530ddcb4`, the 5,475- and
+12,024-token long prompts give `51781aeb4997adb6` and `6d1aad1e485c9362`, and
+the 15-request sampled DSpark set above gives one host's hashes (`92d23bb6`
+... `91f9e23c`) on every run. Each intermediate build gave the same long
+hashes. `mmq_typed` checks the routed kernel's full launch against its
+reference, and that the ranged, sorted launches in three parts (pair and
+single projection) equal the full launch bit for bit. One host, alternated
+with `main` (four legs of both long prompts and the 12 greedy prompts, then
+six legs of the long prompts): identical hashes on every leg.
+
+Before this, a sampled DSpark request on the pair verified greedy blocks, so
+its tokens followed the drafter's learned widths and changed from run to run
+with the same seed; and every such request failed at its end (HTTP 500, *TP
+ranks ran different model calls*): when a cycle evaluated its pending token
+before a one-token step, the runner left its position one short, which a
+greedy request's own selection on rank 1 hid. The runner now counts it.
 
 ## Chat template
 
@@ -152,6 +200,20 @@ Unsloth's 1017 template matches all 15 cases but fails the
 efforts (`medium` renders 62, `minimal` and `xhigh` raise), so it stays
 unpinned and renders as 1017 with a warning.
 
+## Tokenizer
+
+Request text goes through the official pre-tokenizer of `tokenizer.json`: three
+`Split` stages (`\p{N}{1,3}`, the CJK and kana ranges, then the main pattern),
+each over the previous stage's pieces, with ICU's general categories and
+`White_Space` for `\s`. Until #2064 every non-ASCII character outside the CJK
+ranges counted as a letter, so a symbol or punctuation run such as `🦉` or `。`
+lost its trailing newlines to the next piece and took different merges. Over
+158,393 strings (the repository's text in 6,000-character chunks and random
+mixtures of 21 Unicode classes; 19.6M tokens) the token IDs and the start of
+the last piece match the official pre-tokenizer and BPE model on every string;
+the earlier split differed on 20,737 of them, all but two (DEL control
+characters) holding non-ASCII text.
+
 ## Vision
 
 `vision_reference.py` runs the official preprocessing, ViT and aligner on the
@@ -165,6 +227,18 @@ official BF16 forward itself is 5.66% from its FP32 forward, and the GPU span
 
 Image positions route with the gates' image bias (`exp_probs_b_vl`), which
 the Unsloth GGUF carries, and take no Engram term.
+
+`reference.py run --image START=span.npy` takes `vision_reference.py` spans
+and follows the official `Transformer.forward` for them: the span overwrites
+its embeddings, routes with the image bias and gets no Engram contribution.
+On the 1214 `UD-IQ2_XXS` it explains `messages-image-counts` (#2064). Asked
+for the last of a blue and a red swatch after "café 東京 🦉", the oracle names
+blue (log-probability −0.49 against red's −0.96) on the official encoder's
+399 tokens. On Windows Gufo named blue with the one extra token of the old
+pre-tokenizer and names red (−0.34 against −1.24) with the same 399 tokens,
+so the answer is within precision of a tie; the 1017 projector answered red.
+For the last of red, blue the oracle gives blue by 8.1 nats and Gufo by 5.8,
+so the suite asks DeepSeek in that order.
 
 ## Benchmark method
 
@@ -192,7 +266,7 @@ same files), four alternated runs at 16,384-131,072 tokens differ by +0.1 to
 
 llama.cpp `59b716523` (ROCm, `gfx1151`), the only other engine that loads
 this build, cannot fill the reference columns
-([`artifacts/unavailable.json`](artifacts/unavailable.json)). It runs with
+(declared `unsupported` in [`benchmarks.json`](benchmarks.json)). It runs with
 `-ngl 999 -cmoe -lm mmap --moe-cache-mib 92160`: experts stay in the mapped
 files and a 90 GiB cache serves decode. Without `-lm mmap` it pins the experts
 and runs out of memory while loading. On the benchmark's 7,800-word tokenizer
@@ -207,13 +281,13 @@ page cache for a 154 GiB backbone.
 FILES="--gguf DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf \
   --dspark DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
 python3 tools/bench/model-bench.py --model deepseek-v4.1-flash --gufo result/bin/gufo $FILES \
-  run --target gufo --fresh --repetitions 3 --table single-ar,single-dspark
+  run --target gufo --fresh --repetitions 3 --table single-ar,single-drafter
 python3 tools/bench/model-bench.py --model deepseek-v4.1-flash --gufo result/bin/gufo $FILES \
-  run --target gufo --fresh --table multi-ar,multi-dspark,loading,memory \
+  run --target gufo --fresh --table multi-ar,multi-drafter,loading,memory \
   --drop-caches "sync; echo 3 > /proc/sys/vm/drop_caches"
 python3 tools/bench/model-bench.py --model deepseek-v4.1-flash render
 ```
 
-`multi-dspark` compares each completion with an isolated AR run; measure that
-reference first with a `--config` copy of `bench.json` whose `multi-dspark`
+`multi-drafter` compares each completion with an isolated AR run; measure that
+reference first with a `--config` copy of `bench.json` whose `multi-drafter`
 has `"modes": ["ar"]` and `"concurrency": [1]`.
