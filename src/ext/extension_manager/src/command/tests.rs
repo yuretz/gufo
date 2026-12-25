@@ -4,14 +4,14 @@
 use crate::config::Config;
 use crate::digest;
 use crate::error::Error;
-use crate::fs;
+use crate::host::Stream;
 use crate::host::test::Script;
-use crate::host::{Stream, env};
+use gufo_testing::{TempDir, env};
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
 struct Fixture {
-    root: PathBuf,
+    root: TempDir,
     store: PathBuf,
     sdk: PathBuf,
     registry: PathBuf,
@@ -20,7 +20,6 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
         for name in ["GUFO_EXTENSIONS_DIR", "GUFO_SDK_DIR", "GUFO_EXTENSION_REGISTRY"] {
             env::set(name, None);
         }
@@ -29,7 +28,7 @@ impl Drop for Fixture {
 
 fn fixture(name: &str) -> Fixture {
     let guard = env::lock();
-    let root = fs::scratch(&format!("command-{name}"));
+    let root = TempDir::new(&format!("command-{name}"));
     let store = root.join("store");
     let sdk = root.join("sdk");
     let registry = root.join("index.json");
@@ -39,8 +38,8 @@ fn fixture(name: &str) -> Fixture {
     std::fs::write(
         sdk.join("sdk.json"),
         format!(
-            r#"{{"build_id":"bid","cmake":"{}","generator":"Unix Makefiles","host_extensions":["base"]}}"#,
-            cmake.display()
+            r#"{{"build_id":"bid","cmake":{},"generator":"Unix Makefiles","host_extensions":["base"]}}"#,
+            quoted(&cmake)
         ),
     )
     .unwrap();
@@ -51,7 +50,7 @@ fn fixture(name: &str) -> Fixture {
     Fixture { root, store, sdk, registry, _env: guard }
 }
 
-fn config() -> Config {
+pub fn config() -> Config {
     Config {
         build_id: "bid".into(),
         api_version: "0.3.2".into(),
@@ -91,6 +90,13 @@ fn digest_of(tree: &Path) -> String {
     let digest = digest::tree(&mut script, &copy).unwrap();
     std::fs::remove_dir_all(copy).unwrap();
     digest
+}
+
+/// `path` as a quoted JSON string, as installed.json and `list --json` write it:
+/// a Windows path escapes its backslashes.
+fn quoted(path: &Path) -> String {
+    let value = crate::fields::string(path.to_str().unwrap());
+    gufo_json::dump(&value, gufo_json::Numbers::AsParsed).unwrap()
 }
 
 fn text(path: &Path) -> String {
@@ -186,8 +192,8 @@ fn installs_updates_lists_and_removes_a_local_source() {
     assert!(!f.store.join(".staging").exists());
     assert!(!f.store.join("demo/source/.git").exists());
     let state = format!(
-        r#"{{"schema":1,"extensions":[{{"name":"demo","version":"0.1.0","source":{{"kind":"path","location":"{}","revision":""}},"digest":"{digest}","replace_builtin":false}}]}}"#,
-        canonical.display()
+        r#"{{"schema":1,"extensions":[{{"name":"demo","version":"0.1.0","source":{{"kind":"path","location":{},"revision":""}},"digest":"{digest}","replace_builtin":false}}]}}"#,
+        quoted(&canonical)
     ) + "\n";
     assert_eq!(text(&f.store.join("installed.json")), state);
     let configure = &host.calls[9];
@@ -197,9 +203,9 @@ fn installs_updates_lists_and_removes_a_local_source() {
             "run {} -S {} -B {} -G Unix Makefiles -C {} -DGUFO_EXTENSION_DIRS={} -DGUFO_EXTENSION_MODULES=demo",
             f.root.join("cmake").display(),
             f.sdk.display(),
-            f.store.join(".staging/build").display(),
+            f.store.join(".staging").join("build").display(),
             f.sdk.join("profile.cmake").display(),
-            f.store.join(".staging/source").display(),
+            f.store.join(".staging").join("source").display(),
         )
     );
     // Let CMake honor CMAKE_BUILD_PARALLEL_LEVEL or its native default.
@@ -208,7 +214,7 @@ fn installs_updates_lists_and_removes_a_local_source() {
         format!(
             "run {} --build {} --target gufo_ext_module_demo",
             f.root.join("cmake").display(),
-            f.store.join(".staging/build").display(),
+            f.store.join(".staging").join("build").display(),
         )
     );
 
@@ -235,9 +241,9 @@ fn installs_updates_lists_and_removes_a_local_source() {
     assert_eq!(run(&mut host, &["list", "--json"]), Ok(0));
     let json = host.out_text();
     assert!(json.starts_with(&format!(
-        r#"{{"buildId":"bid","store":"{}","registry":"{}","registryError":"","extensions":[{{"name":"core","version":"1.0.0","description":"","builtin":true,"installed":false,"status":"","newest":"","reason":""}},{{"name":"demo","version":"0.1.0","description":"","builtin":false,"installed":true,"status":"needs update","newest":"","reason":"","sourceKind":"path","source":"#,
-        f.store.display(),
-        f.registry.display()
+        r#"{{"buildId":"bid","store":{},"registry":{},"registryError":"","extensions":[{{"name":"core","version":"1.0.0","description":"","builtin":true,"installed":false,"status":"","newest":"","reason":""}},{{"name":"demo","version":"0.1.0","description":"","builtin":false,"installed":true,"status":"needs update","newest":"","reason":"","sourceKind":"path","source":"#,
+        quoted(&f.store),
+        quoted(&f.registry)
     )), "{json}");
     assert!(json.ends_with("}]}\n"));
 
@@ -248,7 +254,7 @@ fn installs_updates_lists_and_removes_a_local_source() {
     assert!(host.calls.contains(&format!(
         "run {} --build {} --target gufo_ext_module_demo",
         f.root.join("cmake").display(),
-        f.store.join("demo/build").display(),
+        f.store.join("demo").join("build").display(),
     )));
     assert!(!f.store.join("demo/modules/build.so.new").exists());
     assert!(!f.store.join("demo/build").exists());
@@ -356,7 +362,7 @@ fn installs_git_sources_and_registry_releases() {
         host.err_text()
     );
     assert_eq!(host.out_text(), "Installed demo 0.1.0 (https://h/demo@0123abcd)\n");
-    let clone = f.store.join(".fetch/clone");
+    let clone = f.store.join(".fetch").join("clone");
     assert!(host.calls.contains(&format!(
         "run git -c core.autocrlf=false clone --quiet --config core.autocrlf=false https://h/demo {}",
         clone.display()
@@ -582,6 +588,6 @@ fn store_and_sdk_errors_name_their_paths() {
     assert_eq!(super::run(&mut host, &with_data, &[b"list"]), Ok(0));
     assert!(host.out_text().starts_with(&format!(
         "Extensions (installed in {}):\n",
-        f.root.join("data/gufo/extensions").display()
+        f.root.join("data").join("gufo").join("extensions").display()
     )));
 }

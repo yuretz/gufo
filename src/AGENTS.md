@@ -32,8 +32,8 @@ its own `AGENTS.md`.
 - **Unique file names.** A new C++ file name must not exist elsewhere under
   `src/`.
 - **Tests mirror the tree.** A component's tests live in
-  `tests/<layer>/<component>/`, matching `src/<layer>/<component>/`; see
-  [tests/AGENTS.md](../tests/AGENTS.md).
+  `tests/<layer>/<component>/`, matching `src/<layer>/<component>/`; a model's
+  in `src/models/<model>/tests/`. See [tests/AGENTS.md](../tests/AGENTS.md).
 - **Reviewed checks.** Every component directory has an entry in
   `tools/ci/review-checks.json`, naming what a reviewer must verify when it
   changes; `tools/ci/review-risk.py` writes them into the PR review guide.
@@ -65,7 +65,7 @@ its own `AGENTS.md`.
 
 - Choose the layer from what the code must include. If a rule fails, move
   the code to the layer whose types it needs; do not add an exception.
-- Name a file after its component and concept (`embedding_service.cpp`, not
+- Name a file after its component and concept (`image_service.cpp`, not
   `service.cpp`).
 - Keep code that changes together in one directory: a facade beside its
   crate, model kernels beside the model.

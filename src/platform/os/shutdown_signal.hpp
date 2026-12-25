@@ -37,6 +37,16 @@ private:
 #endif
 };
 
+/// While alive, a shutdown signal writes `message`, a string literal, to
+/// stderr and exits the process at once with status 0, as a stopped server
+/// does. For long work before the server handles signals itself: no destructor
+/// runs, and as a container's PID 1 the process would otherwise ignore SIGTERM.
+ShutdownSignalGuard ExitOnShutdownSignal(const char* message);
+
+/// Shuts this process down as a SIGTERM from outside does: through the handler
+/// a ShutdownSignalGuard installed, or by the default action without one.
+void RaiseShutdownSignal() noexcept;
+
 /// Called by the server once its shutdown path finished draining workers.
 /// Releases the close/logoff/shutdown event handler's bounded wait so the
 /// process can exit before the OS deadline expires. No-op on POSIX.

@@ -41,6 +41,9 @@
   releaseVersion ? null,
   extensionsFromLock ? false,
   extensions ? [ ],
+  # Compare scratch memory with tools/ci/kernel-resources.json. The limits hold
+  # for the pinned ROCm: turn it off when building with another one.
+  kernelResourceCheck ? true,
   # Devlab correctness binary: the gpu-test configuration (BUILD_TESTING=ON),
   # which keeps the serving, memory and cache assertions and the checked Rust
   # profile that the production configuration compiles out.
@@ -48,6 +51,10 @@
   # With `checked`: CTest labels whose test executables the package also
   # builds and bundles (tools/ci/ctest_bundle.py), for Devlab's GPU runners.
   ctestLabels ? [ ],
+  # With `checked`: build every test target as well, the compile check of the
+  # GPU tests that no hosted job runs. CI builds it in its own job, so the
+  # checked package that Devlab waits for does not wait for test objects.
+  buildTests ? false,
   # GPU code objects in the binary; the HIP runtime loads the one that matches
   # the device. rocmPackages must carry kernels for every target listed.
   gpuTargets ? [ "gfx1151" ],
@@ -113,12 +120,25 @@ let
   hasExtensionSdk = builtins.pathExists (sourceRoot + "/cmake/GufoExtensionSdk.cmake");
   # Revisions before compressed, DWARF-free device code have no check for it.
   hasDeviceCodeCheck = builtins.pathExists (sourceRoot + "/tools/ci/check-device-code.py");
+  # Older revisions build with this definition too, but nothing kept their
+  # scratch allowances up to date. Kernels of added extensions are not in the
+  # list, so a package with such extensions is not checked.
+  hasKernelResourceCheck =
+    kernelResourceCheck
+    && extensions == [ ]
+    && builtins.elem "gfx1151" gpuTargets
+    && lib.hasInfix "kernel-resources.json" (builtins.readFile (sourceRoot + "/.devops/nix/package.nix"));
+  hasReleaseBuildCheck = builtins.pathExists (sourceRoot + "/tools/ci/check-release-build.py");
   # The check and the bundle reader it imports; the production source has no tools.
   deviceCodeCheck = lib.cleanSourceWith {
     src = sourceRoot + "/tools/ci";
     name = "device-code-check";
     filter = path: _type:
-      builtins.elem (baseNameOf path) [ "check-device-code.py" "check-kernel-resources.py" ];
+      builtins.elem (baseNameOf path) [
+        "check-device-code.py"
+        "check-kernel-resources.py"
+        "kernel-resources.json"
+      ];
   };
   # The NPU designs build as a derivation of their own from this sourceRoot
   # (the CI timing baseline overrides it), so the package build does not
@@ -172,12 +192,17 @@ let
       # `gufo eval` reads its default dataset at run time and that dataset is
       # core-owned, so exactly one test-tree file is admitted: the core eval
       # fixture. No model test file enters the production derivation.
+      # Cargo reads the manifest of every workspace member, so the crate that
+      # Rust tests share comes along; nothing builds it.
+      || lib.hasPrefix "tests/support/rust" relativePath
+      || lib.hasPrefix "${relativePath}/" "tests/support/rust"
       || relativePath == evalFixture
       || lib.hasPrefix "${relativePath}/" evalFixture;
   };
 in
 assert lib.versions.majorMinor rocmPackages.clr.version == "10.1";
 assert ctestLabels == [ ] || checked;
+assert !buildTests || checked;
 stdenv.mkDerivation ({
   pname = if checked then "gufo-checked" else "gufo";
   version = packageVersion;
@@ -298,6 +323,10 @@ stdenv.mkDerivation ({
     # (GUFO_LOOM_BUILD_LIBRARY) as a fallback after the installed lib/gufo
     # copy; the package needs only its own copy.
     remove-references-to -t ${loomRuntime} $out/bin/gufo
+  '' + lib.optionalString (loomRuntime != null && ctestLabels != [ ]) ''
+    # Bundled test executables that link the extensions carry the same
+    # fallback; Devlab runs them from the unpacked bundle, never the build tree.
+    find $out/libexec/gufo-tests -type f -exec remove-references-to -t ${loomRuntime} {} +
   '' + ''
     # HIP loads ROCr transitively. Select the patched ABI-compatible runtime
     # without rebuilding the unchanged HIP/BLAS compiler and kernel libraries.
@@ -329,6 +358,14 @@ stdenv.mkDerivation ({
     # Shipped GPU code: compressed offload bundles, no DWARF.
     python3 ${deviceCodeCheck}/check-device-code.py $out \
       --bundler ${rocmPackages.llvm.clang}/bin/clang-offload-bundler
+  '' + lib.optionalString (!checked && hasKernelResourceCheck) ''
+    # Shipped GPU code: no kernel uses more scratch memory than it is allowed.
+    python3 ${deviceCodeCheck}/check-kernel-resources.py $out/bin/.gufo-wrapped \
+      --baseline ${deviceCodeCheck}/kernel-resources.json \
+      --bundler ${rocmPackages.llvm.clang}/bin/clang-offload-bundler
+  '' + lib.optionalString (releaseVersion != null && !checked && hasReleaseBuildCheck) ''
+    # Shipped programs: no assertions or debug checks.
+    python3 ${sourceRoot + "/tools/ci/check-release-build.py"} $out/bin
   '' + lib.optionalString (loomRuntime != null) ''
     # The package carries its own libloom_text_embed (see postFixup); the
     # extension SDK, which pins the build inputs, may name the Loom runtime.
@@ -366,7 +403,7 @@ stdenv.mkDerivation ({
   '';
 
   passthru = {
-    inherit releaseVersion revision rocmPackages rocmRuntime extensionsFromLock xrt iron npuDesigns checked ctestLabels gpuTargets;
+    inherit releaseVersion revision rocmPackages rocmRuntime extensionsFromLock xrt iron npuDesigns checked ctestLabels buildTests gpuTargets;
     extensionMetadata = import ./extension-metadata.nix {
       inherit lib sourceRoot extensions extensionsFromLock;
     };
@@ -387,13 +424,19 @@ stdenv.mkDerivation ({
     mainProgram = "gufo";
   };
 } // lib.optionalAttrs checked {
-  # BUILD_TESTING=ON adds every test target to `all`. Build all of them, so
-  # that every checked build is also the gpu-test compile check; the package
-  # installs gufo and bundles only the selected labels' executables.
+  # BUILD_TESTING=ON adds every test target to `all`; build only what the
+  # package installs, and install without building `all`, unless `buildTests`
+  # asks for every test target.
   buildPhase = ''
     runHook preBuild
+  '' + (if buildTests then ''
     targets=(all)
-  '' + lib.optionalString (ctestLabels != [ ]) ''
+  '' else ''
+    targets=(gufo)
+    if ninja -t targets all | grep -q '^gufo_npu_xrt:'; then
+      targets+=(gufo_npu_xrt)
+    fi
+  '') + lib.optionalString (ctestLabels != [ ]) ''
     tests=$(python3 ../tools/ci/ctest_bundle.py targets --build . \
       ${lib.concatMapStringsSep " " (label: "--label ${lib.escapeShellArg label}") ctestLabels})
     targets+=($tests)

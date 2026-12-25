@@ -1,21 +1,24 @@
 #include "src/cli/serve/serve_request.hpp"
 
-#include <charconv>
 #include <chrono>
-#include <cstdlib>
+#include <cstdint>
 #include <filesystem>
-#include <limits>
-#include <optional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include "src/cli/cli_host.hpp"
 #include "src/cli/video/video.hpp"
+#include "src/ext/process_gtt.hpp"
 #include "src/runtime/logging/logging.hpp"
+#include "src/runtime/mem/ledger.hpp"
+
+struct GufoCliServer : gufo::server::LoadedServer {
+  using LoadedServer::LoadedServer;
+};
 
 namespace gufo::cli {
 namespace {
@@ -27,37 +30,12 @@ std::span<const GufoCliServePair> Pairs(const GufoCliServePair* items,
   return {items, count};
 }
 
-// Keep whole integers on the existing port validation path, even if they
-// exceed the representation of ServeServerConfig::port.
-std::optional<int> EnvPortValue(std::string_view text) {
-  int port = 0;
-  const auto [end, error] =
-      std::from_chars(text.data(), text.data() + text.size(), port);
-  if (end != text.data() + text.size())
-    return std::nullopt;
-  if (error == std::errc::result_out_of_range)
-    return text.front() == '-' ? std::numeric_limits<int>::min()
-                               : std::numeric_limits<int>::max();
-  if (error != std::errc{})
-    return std::nullopt;
-  return port;
-}
-
 server::ServeServerConfig ServerOf(const GufoCliServeServer& options) {
   server::ServeServerConfig config;
-  if (options.host.set) {
+  if (options.host.set)
     config.host = Native(options.host.value);
-  } else if (const char* env_host = std::getenv("HOST");
-             env_host != nullptr && *env_host != '\0') {
-    config.host = env_host;
-  }
-  if (options.port.set) {
+  if (options.port.set)
     config.port = static_cast<int>(options.port.value);
-  } else if (const char* env_port = std::getenv("PORT");
-             env_port != nullptr && *env_port != '\0') {
-    if (const auto applied_port = EnvPortValue(env_port))
-      config.port = *applied_port;
-  }
   Set(options.session_count, &config.session_count);
   Set(options.max_connections, &config.max_connections);
   Set(options.max_request_bytes, &config.max_request_body_bytes);
@@ -136,34 +114,6 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   return text;
 }
 
-server::VideoServeConfig VideoOf(const GufoCliServeVideo& options) {
-  server::VideoServeConfig video;
-  video.model = PathOf(options.model);
-  Set(options.root, &video.root);
-  video.manifest = options.manifest.set ? PathOf(options.manifest.value)
-                                        : DefaultH3SourceManifest();
-  Set(options.ttl_seconds, &video.ttl_seconds);
-  video.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  return video;
-}
-
-server::ImageServeConfig ImageOf(const GufoCliServeImage& options) {
-  server::ImageServeConfig image;
-  image.model = PathOf(options.model);
-  image.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  for (const auto& lora : Pairs(options.loras, options.lora_count))
-    image.loras.files.emplace_back(Native(lora.name), PathOf(lora.value));
-  if (options.lora_default_count != 0) {
-    for (const auto& lora :
-         std::span(options.lora_defaults, options.lora_default_count))
-      image.loras.defaults.push_back({Native(lora.name), lora.scale});
-  }
-  Set(options.steps_default, &image.steps_default);
-  return image;
-}
-
 server::SpeechServeConfig SpeechOf(const GufoCliServeSpeech& options) {
   server::SpeechServeConfig speech;
   speech.tts = options.tts;
@@ -183,64 +133,48 @@ server::SpeechServeConfig SpeechOf(const GufoCliServeSpeech& options) {
   return speech;
 }
 
-server::EmbeddingServeConfig EmbeddingOf(const GufoCliServeEmbedding& options) {
-  server::EmbeddingServeConfig embedding;
-  embedding.model = PathOf(options.model);
-  embedding.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  embedding.default_prompt_name = Native(options.default_prompt_name);
-  return embedding;
+ext::Capability CapabilityOf(GufoCliModelKind kind) {
+  switch (kind) {
+    case GUFO_CLI_MODEL_EMBEDDING:
+      return ext::Capability::kEmbeddings;
+    case GUFO_CLI_MODEL_RERANK:
+      return ext::Capability::kRerank;
+    case GUFO_CLI_MODEL_AUDIO_GENERATION:
+      return ext::Capability::kAudioGeneration;
+    case GUFO_CLI_MODEL_FRAME_POSTPROCESS:
+      return ext::Capability::kFramePostprocess;
+    case GUFO_CLI_MODEL_OBJECT_GENERATION:
+      return ext::Capability::kObjectGeneration;
+    case GUFO_CLI_MODEL_IMAGE:
+      return ext::Capability::kImageGeneration;
+    case GUFO_CLI_MODEL_VIDEO:
+      return ext::Capability::kVideoGeneration;
+    case GUFO_CLI_MODEL_DECISION:
+      break;
+  }
+  return ext::Capability::kDecision;
 }
 
-server::DecisionServeConfig DecisionOf(const GufoCliServeDecision& options) {
-  server::DecisionServeConfig decision;
-  decision.model = PathOf(options.model);
-  decision.mmproj = PathOf(options.mmproj);
-  decision.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  Set(options.context, &decision.context);
-  return decision;
-}
-
-server::RerankServeConfig RerankOf(const GufoCliServeRerank& options) {
-  server::RerankServeConfig rerank;
-  rerank.model = PathOf(options.model);
-  rerank.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  return rerank;
-}
-
-server::MediaServeConfig MediaOf(const GufoCliServeMedia& options) {
-  server::MediaServeConfig media;
-  const std::string_view modality = View(options.modality);
-  media.capability = modality == "frame-postprocess"
-                         ? server::MediaCapability::kFramePostprocess
-                     : modality == "object-generation"
-                         ? server::MediaCapability::kObjectGeneration
-                         : server::MediaCapability::kAudioGeneration;
-  media.model = PathOf(options.model);
-  Set(options.root, &media.root);
-  Set(options.ttl_seconds, &media.ttl_seconds);
-  media.served_model_names =
-      Strings(options.served_model_names, options.served_model_name_count);
-  return media;
+server::ModelServeConfig ModelOf(const GufoCliServeModel& options) {
+  std::filesystem::path manifest;
+  if (options.manifest.set)
+    manifest = PathOf(options.manifest.value);
+  else if (options.kind == GUFO_CLI_MODEL_VIDEO)
+    manifest = DefaultH3SourceManifest();
+  return {.capability = CapabilityOf(options.kind),
+          .model = PathOf(options.model),
+          .launch = &options.launch,
+          .served_model_name = Native(options.served_model_name),
+          .projector = Native(options.mmproj),
+          .context = options.context,
+          .manifest = std::move(manifest)};
 }
 
 server::ServeModalityConfig ModalityOf(const GufoCliServeRequest& request) {
-  if (request.video != nullptr)
-    return VideoOf(*request.video);
-  if (request.image != nullptr)
-    return ImageOf(*request.image);
   if (request.speech != nullptr)
     return SpeechOf(*request.speech);
-  if (request.embedding != nullptr)
-    return EmbeddingOf(*request.embedding);
-  if (request.decision != nullptr)
-    return DecisionOf(*request.decision);
-  if (request.rerank != nullptr)
-    return RerankOf(*request.rerank);
-  if (request.media != nullptr)
-    return MediaOf(*request.media);
+  if (request.model != nullptr)
+    return ModelOf(*request.model);
   return TextOf(*request.llm);
 }
 
@@ -254,7 +188,60 @@ server::ServeConfig ServeConfigOf(const GufoCliServeRequest& request) {
       .tokens =
           Strings(request.provider_options, request.provider_option_count)};
   config.modality = ModalityOf(request);
+  if (request.check_only)
+    config.check_only = {
+        .provider = std::string(View(request.model_provider)),
+        .extension = std::string(View(request.model_extension))};
   return config;
+}
+
+GufoCliServer* OpenServer(GufoCliRegistry* registry,
+                          const GufoCliServeRequest* request,
+                          GufoServedModel* served, std::int32_t* exit_code,
+                          bool* print_usage) noexcept {
+  auto server = std::make_unique<GufoCliServer>(registry->registry,
+                                                ServeConfigOf(*request));
+  const auto result = server->Load();
+  // Rust writes to the same streams after the callback returns.
+  FlushOutput();
+  if (!result) {
+    *served = server->Served();
+    return server.release();
+  }
+  server.reset();
+  FlushOutput();
+  *exit_code = result->exit_code;
+  *print_usage = result->print_usage;
+  return nullptr;
+}
+
+void CloseServer(GufoCliServer* server) noexcept {
+  delete server;
+  FlushOutput();
+}
+
+const GufoCliPeersHost& PeersHost() noexcept {
+  static constexpr GufoCliPeersHost kHost{
+      .beat_ms = 5000,
+      .log =
+          [](std::uint32_t level, GufoCliBytes component,
+             GufoCliBytes text) noexcept {
+            server::Logger::Log(static_cast<server::LogLevel>(level),
+                                View(component), View(text));
+          },
+      .memory =
+          [](std::uint64_t* held, std::uint64_t* promised) noexcept {
+            *held = ext::ReadProcessGttBytes();
+            const auto& ledger = mem::StateLedger::Process();
+            const auto totals = ledger.Totals();
+            const auto grant = ledger.LenderGrantBytes();
+            *promised =
+                totals.outstanding_bytes + (grant > totals.lendable_bytes
+                                                ? grant - totals.lendable_bytes
+                                                : 0);
+          },
+  };
+  return kHost;
 }
 
 }  // namespace gufo::cli

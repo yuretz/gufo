@@ -304,6 +304,12 @@ struct Entry {
   double protect = 1;
 };
 
+/* Whether a batch counts as a default prompt pass (Policy::narrow_rows). */
+bool narrow_pass(const Policy& policy, uint32_t n_tokens) {
+  return n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows &&
+         uint64_t{n_tokens} * 4 >= policy.narrow_rows;
+}
+
 double protect_of(double uses, double max_class) {
   if (uses < 1.0)
     return 1.0;
@@ -786,7 +792,8 @@ struct Store::Impl {
    * 8-9% slower on DeepSeek V4.1 Flash), and plain keep values kept most of
    * them through decode (decode +2% instead of +7%). A batch's protected
    * hits are handled at pop time (the protection differs per prepare). */
-  void rebuild_victims(uint32_t own) {
+  void rebuild_victims(uint32_t own, uint32_t skip_layer = kNoLayer,
+                       const std::vector<uint8_t>* skip_hits = nullptr) {
     VictimList& list = victims[own];
     list.class_bound = class_bound;
     list.built_layer = prepare_layer;
@@ -800,7 +807,8 @@ struct Store::Impl {
       for (uint32_t i = 0; i < slots.size(); ++i) {
         const Slot& s = slots[i];
         if (s.layer == kNoSlot ||
-            (larger ? s.size_class <= own : s.size_class != own))
+            (larger ? s.size_class <= own : s.size_class != own) ||
+            (skip_hits && s.layer == skip_layer && (*skip_hits)[s.expert]))
           continue;
         const Entry& e = entry(s.layer, s.expert);
         /* Decode weighs an expert held in a larger class's slot by the
@@ -863,6 +871,7 @@ struct Store::Impl {
         return slot;
       }
     bool rebuilt = false;
+    bool filtered = false;
     for (;;) {
       VictimList& list = victims[own];
       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
@@ -886,9 +895,17 @@ struct Store::Impl {
         slots[victim].layer = slots[victim].expert = kNoSlot;
         return victim;
       }
-      if (rebuilt)
-        return kNoSlot;
-      // A fresh list ran out of usable entries: one rebuild, then give up.
+      if (!rebuilt)
+        continue;
+      if (!filtered) {
+        /* When kVictims or more tied slots (e.g. cold-start age 0) all belong
+         * to the current layer's protected hits, exclude them and rescan once
+         * instead of falling back to emergency heap allocations. */
+        rebuild_victims(own, layer, &hits);
+        filtered = true;
+        continue;
+      }
+      return kNoSlot;
     }
   }
 
@@ -1158,6 +1175,7 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
       src.bytes = piece.bytes;
       max_bytes[p] = std::max(max_bytes[p], src.bytes);
       combined += src.bytes;
+      store->stats.total_expert_bytes += src.bytes * store->n_expert;
     }
     // Slot bases stay 256-byte aligned, as the chunk allocations are.
     combined = (combined + 255) / 256 * 256;
@@ -1673,13 +1691,19 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
   return tasks;
 }
 
-/* The compact prefetch stage is bought when prefetch first starts, or by
- * Fit. `stage_bytes`, when given, receives its size, bought now or before. */
-bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
+/* Bytes of each piece in one row of the prefetch stage. */
+std::array<uint64_t, kMaxPieces> stage_piece_bytes(const Store::Impl* store) {
   std::array<uint64_t, kMaxPieces> bytes{};
   for (uint32_t p = 0; p < store->n_pieces; ++p)
     for (uint32_t layer = 0; layer < store->n_layer; ++layer)
       bytes[p] = std::max(bytes[p], store->source[layer][p].bytes);
+  return bytes;
+}
+
+/* The compact prefetch stage is bought when prefetch first starts, or by
+ * Fit. `stage_bytes`, when given, receives its size, bought now or before. */
+bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
+  const std::array<uint64_t, kMaxPieces> bytes = stage_piece_bytes(store);
   if (stage_bytes) {
     *stage_bytes = 0;
     for (uint32_t p = 0; p < store->n_pieces; ++p)
@@ -2039,8 +2063,10 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   ++store->tick;
   if (layer == 0) {
     store->stats.tokens += n_tokens;
-    if (n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows)
+    if (narrow_pass(policy, n_tokens)) {
+      ++store->stats.narrow_passes;
       store->stats.narrow_tokens += n_tokens;
+    }
   }
   const uint64_t now = store->clock[layer];
   std::vector<uint8_t>& missing = store->missing;
@@ -2293,8 +2319,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       return abandon();
     }
     store->stats.read_wait_ns += store->readers->last_wait_ns();
-    const bool narrow =
-        n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows;
+    const bool narrow = narrow_pass(policy, n_tokens);
     if (narrow) {
       store->stats.narrow_read_wait_ns += store->readers->last_wait_ns();
       store->stats.narrow_bytes_read += demand_bytes;
@@ -2542,6 +2567,28 @@ uint64_t Store::FloorBytes() const {
 
 bool Store::InDeviceMemory() const {
   return impl_->dedicated_heap;
+}
+
+uint64_t Store::PendingStageBytes() const {
+  uint64_t total = 0;
+  if (!impl_->stage_pairs)
+    for (const uint64_t bytes : stage_piece_bytes(impl_.get()))
+      total += bytes * impl_->policy.prefetch_stage_rows;
+  return total;
+}
+
+std::optional<uint64_t> SmallHeapFreeBytes() {
+  size_t heap_free = 0, heap_total = 0;
+  if (!platform::DevicePagesUseHostMemory())
+    return std::nullopt;
+  if (mem::MemGetInfo(&heap_free, &heap_total) != hipSuccess) {
+    (void)hipGetLastError();
+    return std::nullopt;
+  }
+  const auto host = platform::QueryHostMemory();
+  if (!host || mem::HeapCoversHost(heap_total, host->total_bytes))
+    return std::nullopt;
+  return heap_free;
 }
 
 uint64_t Store::AvailableBytes() const {

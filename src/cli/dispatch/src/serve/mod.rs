@@ -8,27 +8,28 @@ mod decision;
 mod embedding;
 mod image;
 mod media;
+mod model;
 mod rerank;
 mod speech;
 mod text;
 mod video;
 
+use gufo_extension_manager::DRAFT_OPTIONS;
+
 use crate::abi::GufoCliBytes;
-use crate::dispatch::{Host, Registry, error, print, usage_error};
+use crate::args::os_string;
+use crate::dispatch::{
+    Host, Missing, Registry, Resolved, error, last, named_draft, print, usage_error,
+};
 use crate::parser::{Kind, Parsed, Parser};
 use crate::provider::ProviderOptions;
 pub(crate) use crate::values::{
     GufoCliSigned, GufoCliString, GufoCliUnsigned, signed, string, texts, unsigned,
 };
 
-pub(crate) use decision::GufoCliServeDecision;
-pub(crate) use embedding::GufoCliServeEmbedding;
-pub(crate) use image::GufoCliServeImage;
-pub(crate) use media::GufoCliServeMedia;
-pub(crate) use rerank::GufoCliServeRerank;
+pub(crate) use model::GufoCliServeModel;
 pub(crate) use speech::GufoCliServeSpeech;
 pub(crate) use text::GufoCliServeLlm;
-pub(crate) use video::GufoCliServeVideo;
 
 /// `NAME=VALUE`, as `--voice` and `--lora` give it.
 #[repr(C)]
@@ -48,32 +49,41 @@ pub struct GufoCliServeRequest {
     pub provider_options: *const GufoCliBytes,
     pub provider_option_count: usize,
     pub llm: *const GufoCliServeLlm,
-    pub video: *const GufoCliServeVideo,
-    pub image: *const GufoCliServeImage,
     pub speech: *const GufoCliServeSpeech,
-    pub embedding: *const GufoCliServeEmbedding,
-    pub decision: *const GufoCliServeDecision,
-    pub rerank: *const GufoCliServeRerank,
-    pub media: *const GufoCliServeMedia,
+    /// A model whose service this command owns.
+    pub model: *const GufoCliServeModel,
+    /// Only check the request, before its model is downloaded.
+    pub check_only: bool,
+    /// With `check_only`, what runs the model: its provider, or only the
+    /// extension when the provider is not known yet.
+    pub model_provider: GufoCliBytes,
+    pub model_extension: GufoCliBytes,
 }
 
 impl Request {
-    /// Calls `run` with the C mirror of the request, valid for the call.
-    pub(crate) fn with_ffi<R>(&self, run: impl FnOnce(&GufoCliServeRequest) -> R) -> R {
+    /// Calls `run` with the C mirror of the request, valid for the call; with
+    /// a `missing` model, a request to check only.
+    pub(crate) fn with_ffi<R>(
+        &self,
+        missing: Option<&Missing>,
+        run: impl FnOnce(&GufoCliServeRequest) -> R,
+    ) -> R {
         let options = texts(&self.provider_options);
+        let server = self
+            .server
+            .resolved(|name| std::env::var_os(name).map(|value| value.as_encoded_bytes().to_vec()));
         let mut request = GufoCliServeRequest {
-            server: self.server.ffi(),
+            server: server.ffi(),
             provider_command: GufoCliBytes::new(&self.provider_command),
             provider_options: options.as_ptr(),
             provider_option_count: options.len(),
             llm: std::ptr::null(),
-            video: std::ptr::null(),
-            image: std::ptr::null(),
             speech: std::ptr::null(),
-            embedding: std::ptr::null(),
-            decision: std::ptr::null(),
-            rerank: std::ptr::null(),
-            media: std::ptr::null(),
+            model: std::ptr::null(),
+            check_only: missing.is_some(),
+            model_provider: missing.map_or(GufoCliBytes::EMPTY, |m| GufoCliBytes::new(&m.provider)),
+            model_extension: missing
+                .map_or(GufoCliBytes::EMPTY, |m| GufoCliBytes::new(&m.extension)),
         };
         match &self.modality {
             Modality::Text(config) => {
@@ -81,41 +91,35 @@ impl Request {
                 request.llm = &config;
                 run(&request)
             }
-            Modality::Video(config) => {
-                let (config, _arrays) = config.ffi();
-                request.video = &config;
+            Modality::Video(config) => config.serve(|model| {
+                request.model = model;
                 run(&request)
-            }
-            Modality::Image(config) => {
-                let (config, _arrays) = config.ffi();
-                request.image = &config;
-                run(&request)
-            }
+            }),
             Modality::Speech(config) => {
                 let (config, _arrays) = config.ffi();
                 request.speech = &config;
                 run(&request)
             }
-            Modality::Embedding(config) => {
-                let (config, _arrays) = config.ffi();
-                request.embedding = &config;
+            Modality::Embedding(config) => config.serve(|model| {
+                request.model = model;
                 run(&request)
-            }
-            Modality::Decision(config) => {
-                let (config, _arrays) = config.ffi();
-                request.decision = &config;
+            }),
+            Modality::Decision(config) => config.serve(|model| {
+                request.model = model;
                 run(&request)
-            }
-            Modality::Rerank(config) => {
-                let (config, _arrays) = config.ffi();
-                request.rerank = &config;
+            }),
+            Modality::Rerank(config) => config.serve(|model| {
+                request.model = model;
                 run(&request)
-            }
-            Modality::Media(config) => {
-                let (config, _arrays) = config.ffi();
-                request.media = &config;
+            }),
+            Modality::Image(config) => config.serve(|model| {
+                request.model = model;
                 run(&request)
-            }
+            }),
+            Modality::Media(config) => config.serve(|model| {
+                request.model = model;
+                run(&request)
+            }),
         }
     }
 }
@@ -155,9 +159,33 @@ pub(crate) struct Server {
     pub max_request_bytes: Option<u64>,
     pub verbose: bool,
     pub log_level: Option<Vec<u8>>,
+    /// Never download a missing model; the host does not see it.
+    pub no_download: bool,
+}
+
+/// The whole decimal integer `text`, at the end of the range it exceeds, so
+/// that the check of the port reports it.
+fn environment_port(text: &[u8]) -> Option<i32> {
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let beyond = if digits.len() == text.len() { i32::MAX } else { i32::MIN };
+    Some(std::str::from_utf8(text).ok()?.parse().unwrap_or(beyond))
 }
 
 impl Server {
+    /// Without `--host` and `--port`, a nonempty `HOST` and a whole `PORT` of
+    /// the environment apply.
+    fn resolved(&self, environment: impl Fn(&str) -> Option<Vec<u8>>) -> Self {
+        let environment = |name| environment(name).filter(|value| !value.is_empty());
+        let mut server = self.clone();
+        server.host = server.host.or_else(|| environment("HOST"));
+        server.port =
+            server.port.or_else(|| environment("PORT").and_then(|port| environment_port(&port)));
+        server
+    }
+
     pub(crate) fn ffi(&self) -> GufoCliServeServer {
         GufoCliServeServer {
             host: string(&self.host),
@@ -182,6 +210,46 @@ pub(crate) enum Modality {
     Decision(decision::Config),
     Rerank(rerank::Config),
     Media(media::Config),
+}
+
+impl Modality {
+    /// `--model`, as given.
+    fn model(&self) -> &[u8] {
+        match self {
+            Modality::Text(config) => &config.model,
+            Modality::Video(config) => &config.model,
+            Modality::Image(config) => &config.model,
+            Modality::Speech(config) => &config.model,
+            Modality::Embedding(config) => &config.model,
+            Modality::Decision(config) => &config.model,
+            Modality::Rerank(config) => &config.model,
+            Modality::Media(config) => &config.model,
+        }
+    }
+
+    /// The subcommand and the name other processes learn: the first served
+    /// name, or the last part of `--model`, never a path.
+    pub(crate) fn identity(&self) -> (&'static str, String) {
+        let (kind, names) = match self {
+            Modality::Text(config) => ("llm", &config.served_model_names),
+            Modality::Video(config) => ("video", &config.served_model_names),
+            Modality::Image(config) => ("image", &config.served_model_names),
+            Modality::Speech(config) => {
+                (if config.tts { "tts" } else { "asr" }, &config.served_model_names)
+            }
+            Modality::Embedding(config) => ("embedding", &config.served_model_names),
+            Modality::Decision(config) => ("decision", &config.served_model_names),
+            Modality::Rerank(config) => ("rerank", &config.served_model_names),
+            Modality::Media(config) => ("media", &config.served_model_names),
+        };
+        let path = os_string(self.model());
+        let last = || {
+            let name = std::path::Path::new(&path).file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        };
+        let name = names.first().map(|name| String::from_utf8_lossy(name).into_owned());
+        (kind, name.unwrap_or_else(last))
+    }
 }
 
 /// The parsed `gufo serve` command line (`GufoCliServeRequest`).
@@ -221,6 +289,7 @@ pub(crate) struct ServerOptions {
     session_count: Option<usize>,
     max_connections: usize,
     max_request_bytes: usize,
+    no_download: usize,
     log_level: usize,
     verbose: usize,
 }
@@ -255,6 +324,14 @@ pub(crate) fn add_server_options(parser: &mut Parser, sessions: bool) -> ServerO
         b"Server",
         Kind::Unsigned,
     );
+    let no_download = parser.add(
+        b"",
+        b"--no-download",
+        b"",
+        b"Fail when the model is not installed instead of downloading it",
+        b"Server",
+        Kind::Flag,
+    );
     let log_level =
         parser.add(b"", b"--log-level", b"LEVEL", LOG_LEVEL_HELP, b"Logging", Kind::Custom);
     let verbose = parser.add(b"-v", b"--verbose", b"", VERBOSE_HELP, b"Logging", Kind::Flag);
@@ -264,6 +341,7 @@ pub(crate) fn add_server_options(parser: &mut Parser, sessions: bool) -> ServerO
         session_count,
         max_connections,
         max_request_bytes,
+        no_download,
         log_level,
         verbose,
     }
@@ -296,6 +374,7 @@ impl ServerOptions {
             max_request_bytes: parsed.unsigned(self.max_request_bytes),
             verbose: parsed.flag(self.verbose),
             log_level: parsed.bytes(self.log_level),
+            no_download: parsed.flag(self.no_download),
         }
     }
 }
@@ -389,13 +468,19 @@ fn modality_help<C: Command>(host: &impl Host, topic: &[u8], sessions: bool) -> 
 /// The modalities, for the overview: name and description.
 const MODALITY_HELP: &[(&str, &str)] = &[
     ("llm", "Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]"),
-    ("video", "Serve MiniMax H3 video generation endpoint (/v1/video/generations)"),
+    ("video", "Serve MiniMax H3 video generation endpoint (/v1/videos)"),
     ("image", "Serve Qwen-Image-2.1 (/v1/images/generations, /v1/images/edits)"),
     ("tts", "Serve Qwen3-TTS speech synthesis (/v1/audio/speech)"),
     ("asr", "Serve Qwen3-ASR transcription (/v1/audio/transcriptions)"),
-    ("embedding", "Serve EmbeddingGemma 2 text, image and audio embeddings (/v1/embeddings)"),
+    (
+        "embedding",
+        "Serve EmbeddingGemma 2 text, image, audio and video embeddings (/v1/embeddings)",
+    ),
     ("decision", "Serve decision models (/v1/systemone)"),
-    ("rerank", "Serve reranking models (/v1/rerank, /v1/reranking, /rerank)"),
+    (
+        "rerank",
+        "Serve reranking models (/v1/rerank, /v1/reranking, /rerank, /reranking, /v2/rerank)",
+    ),
     ("audio-generation", "Serve music and sound effects (experimental: /v1/audio/music)"),
     ("frame-postprocess", "Serve upscaling and frame interpolation (experimental)"),
     ("object-generation", "Serve 3D object generation (experimental: /v1/3d/generations)"),
@@ -415,12 +500,78 @@ fn overview() -> Vec<u8> {
 pub(crate) fn run(host: &impl Host, args: &[&[u8]]) -> i32 {
     host.prepare_serve_process();
     let registry = host.open_registry();
-    let code = run_with(host, &registry, args);
+    let code = serve(host, &registry, args);
     host.close_registry(registry);
     code
 }
 
-fn run_with(host: &impl Host, registry: &Registry, args: &[&[u8]]) -> i32 {
+fn serve(host: &impl Host, registry: &Registry, args: &[&[u8]]) -> i32 {
+    run_with(host, registry, args, &mut |request| {
+        host.print_banner(&[]);
+        host.run_server(registry, &request)
+    })
+}
+
+/// Runs the command line `args` of `gufo serve`, whose model `resolved` found
+/// missing: checks everything else, installs the model, then serves it.
+pub(crate) fn run_missing(host: &impl Host, args: &[&[u8]], resolved: Resolved) -> i32 {
+    host.prepare_serve_process();
+    let registry = host.open_registry();
+    let missing = resolved.missing.clone();
+    let mut installed = false;
+    let mut install = |request: Request| {
+        let missing = match missing.as_slice() {
+            [missing] if !request.server.no_download && request.modality.model() == missing.id => {
+                missing
+            }
+            // Nothing to download: the error every other command prints,
+            // unless another process installed the model since.
+            _ => {
+                let resolved = host.resolve_models(args, false);
+                installed = resolved.is_ok();
+                return (resolved.err().unwrap_or(0), false);
+            }
+        };
+        if let Some((option, path)) = unreadable(args) {
+            error(&[b"Error: ", option, b" file '", path, b"' does not exist\n"]);
+            return (2, false);
+        }
+        let checked = host.check_server(&registry, &request, missing);
+        if checked.0 != 0 {
+            return checked;
+        }
+        match host.install_model(&missing.id, named_draft(args)) {
+            Ok(()) => installed = true,
+            Err(code) => return (code, false),
+        }
+        (0, false)
+    };
+    let mut code = resolved.run(false, |args| run_with(host, &registry, &args[2..], &mut install));
+    if installed {
+        code = match host.resolve_models(args, false) {
+            Ok(resolved) => resolved.run(true, |args| serve(host, &registry, &args[2..])),
+            Err(code) => code,
+        };
+    }
+    host.close_registry(registry);
+    code
+}
+
+/// The first draft model or projector of `args` that names no file.
+fn unreadable<'a>(args: &[&'a [u8]]) -> Option<(&'static [u8], &'a [u8])> {
+    let options = DRAFT_OPTIONS.iter().chain(&["--mmproj"]).map(|option| option.as_bytes());
+    let mut given = options.filter_map(|option| Some((option, last(args, option)?)));
+    given.find(|(_, path)| !path.is_empty() && std::fs::metadata(os_string(path)).is_err())
+}
+
+/// Parses `args` and calls `launch` with the request, unless help or a usage
+/// error ends the command; the exit code.
+fn run_with(
+    host: &impl Host,
+    registry: &Registry,
+    args: &[&[u8]],
+    launch: &mut dyn FnMut(Request) -> (i32, bool),
+) -> i32 {
     // Identify the modality only after leading server options. The selected
     // parser consumes every option together, so --served-model-name -v and
     // --model audio cannot be mistaken for server flags or subcommands.
@@ -458,9 +609,8 @@ fn run_with(host: &impl Host, registry: &Registry, args: &[&[u8]]) -> i32 {
         break;
     }
 
-    let run = |request: Request| {
-        host.print_banner(&[]);
-        let (code, print_usage) = host.run_server(registry, &request);
+    let mut run = |request: Request| {
+        let (code, print_usage) = launch(request);
         if print_usage {
             print_help(host, subcommand);
         }

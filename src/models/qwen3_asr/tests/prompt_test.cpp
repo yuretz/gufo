@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "src/models/qwen3_asr/tokenizer.hpp"
+#include "tests/support/model_path.hpp"
+#include "tests/support/source_path.hpp"
 
 namespace qwen3_asr = gufo::models::qwen3_asr;
 
@@ -101,23 +103,16 @@ std::vector<Element> ReadNpy(const std::filesystem::path& path,
 }  // namespace
 
 int main() {
-  const char* configured_model = std::getenv("QWEN3_ASR_MODEL_ROOT");
   const std::filesystem::path model_root =
-      configured_model != nullptr ? configured_model
-                                  : "/var/llms/huggingface/hub/"
-                                    "models--Qwen--Qwen3-ASR-1.7B/snapshots/"
-                                    "7278e1e70fe206f11671096ffdd38061171dd6e5";
-  const char* configured_artifacts = std::getenv("QWEN3_ASR_ARTIFACTS");
-  // No default location: the test skips unless QWEN3_ASR_ARTIFACTS is set.
-  const std::filesystem::path artifacts =
-      configured_artifacts != nullptr ? configured_artifacts : "";
-  if (artifacts.empty() ||
-      !std::filesystem::is_regular_file(model_root / "vocab.json") ||
-      !std::filesystem::is_regular_file(artifacts / "prompt_ids.npy") ||
-      !std::filesystem::is_regular_file(artifacts / "generated_ids.npy")) {
-    std::cerr << "SKIP qwen3_asr_prompt_test: model or artifacts unavailable\n";
+      gufo::testing::ModelPath("qwen3-asr", "QWEN3_ASR_MODEL_ROOT");
+  if (model_root.empty()) {
+    std::cerr << "SKIP qwen3_asr_prompt_test: no model given\n";
     return 77;
   }
+  Check(std::filesystem::is_regular_file(model_root / "config.json"),
+        "no config.json in " + model_root.string());
+  const std::filesystem::path artifacts =
+      gufo::testing::SourcePath(GUFO_QWEN3_ASR_REFERENCE);
 
   qwen3_asr::Tokenizer tokenizer;
   std::string error;
@@ -126,7 +121,7 @@ int main() {
       ReadNpy<std::int32_t>(artifacts / "prompt_ids.npy", "<i4");
   const std::vector<std::uint32_t> prompt = qwen3_asr::BuildPrompt(
       tokenizer,
-      {.context = "", .language = std::nullopt, .audio_embedding_tokens = 196});
+      {.context = "", .language = std::nullopt, .audio_embedding_tokens = 130});
   Check(prompt.size() == expected_prompt.size(),
         "official prompt token count differs");
   for (std::size_t index = 0; index < prompt.size(); ++index) {
@@ -153,9 +148,8 @@ int main() {
       qwen3_asr::ParseTranscription(decoded, std::nullopt);
   Check(transcription.language == "English", "language parsing differs");
   Check(transcription.text ==
-            "Uh huh. Oh yeah, yeah. He wasn't even that big when I started "
-            "listening to him, but and his solo music didn't do overly well, "
-            "but he did very well when he started writing for other people.",
+            "It is said with truth that every building is constructed stone by "
+            "stone, and the same may be said of knowledge. Extract.",
         "decoded official transcript differs");
 
   std::cout << "PASS qwen3_asr_prompt_test tokens=" << prompt.size()

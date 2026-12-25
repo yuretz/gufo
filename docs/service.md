@@ -10,6 +10,10 @@ binary.
   every route, `/health` included, answers 503 with `Retry-After: 1` and the
   load stage. `GET /ready` answers 200 once the server can serve, so use it as
   the readiness check.
+- **Downloading.** A model given by its ID that isn't installed downloads
+  before the port opens, which can outlast a supervisor's start timeout. Run
+  `gufo model install ID` beforehand and add `--no-download`, or allow a long
+  first start; a download that was cut off resumes.
 - **Stopping.** `SIGTERM` or `SIGINT` closes the listener, cancels the
   requests in flight (clients see a cut-off response and should retry),
   finishes the disk cache writes it accepted and exits with status 0. Give the
@@ -19,6 +23,12 @@ binary.
   failure. A GPU that hangs keeps `/health` answering: add
   `--stall-timeout-ms 60000` or more so a server that stops making progress
   exits too (see [GPU failures](server/operations.md)).
+- **Memory.** The RAM cache normally uses GPU memory (GTT), which isn't part of
+  the resident memory (RSS) that `top` shows. When the system has too few free
+  2 MiB blocks left, for example during a large build, the cache takes ordinary
+  host memory instead, and resident memory can jump by several GiB. That isn't a
+  leak: the cache still stays within its [budget](cache.md#ram)
+  (`--cache-ram-bytes`).
 - **Restarting.** Each start loads the whole model, which can take minutes.
   `--cache-disk` keeps conversations across restarts, so clients don't pay for
   their prompts again.
@@ -44,7 +54,9 @@ loginctl enable-linger "$USER"
 systemctl --user start gufo
 ```
 
-Edit its `Exec=` line for your model first. The unit:
+Edit its `Exec=` line for your model first, and put the model in
+`~/.local/share/gufo/models`: the container can't download into a read-only
+folder. The unit:
 
 - mounts the models read-only and keeps the disk cache in
   `~/.local/state/gufo`, outside `~/.cache`, which cleanup tools empty;
@@ -91,6 +103,7 @@ WantedBy=multi-user.target
 ```
 
 ```sh
+gufo model install qwen4-35b-a3b-q4    # as the unit's user
 sudo systemctl daemon-reload
 sudo systemctl enable --now gufo
 journalctl -u gufo -f

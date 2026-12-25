@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -11,8 +13,6 @@
 #include <windows.h>
 #else
 #include <unistd.h>
-
-#include <cstring>
 #endif
 
 namespace gufo::platform {
@@ -111,6 +111,45 @@ ShutdownSignalGuard::~ShutdownSignalGuard() {
     (void)::sigaction(SIGINT, &previous_interrupt_, nullptr);
   }
 #endif
+}
+
+namespace {
+
+std::atomic<const char*> g_exit_message{nullptr};
+static_assert(std::atomic<const char*>::is_always_lock_free);
+
+extern "C" void ExitWithMessage(int /*signal*/) {
+  const char* message = g_exit_message.load(std::memory_order_acquire);
+  const auto length = static_cast<unsigned>(std::strlen(message));
+#if defined(_WIN32)
+  DWORD written = 0;
+  (void)WriteFile(GetStdHandle(STD_ERROR_HANDLE), message, length, &written,
+                  nullptr);
+#else
+  const auto written = ::write(STDERR_FILENO, message, length);
+  (void)written;
+#endif
+  std::_Exit(0);
+}
+
+}  // namespace
+
+ShutdownSignalGuard ExitOnShutdownSignal(const char* message) {
+  g_exit_message.store(message, std::memory_order_release);
+  return ShutdownSignalGuard(&ExitWithMessage);
+}
+
+void RaiseShutdownSignal() noexcept {
+#if defined(_WIN32)
+  // The guard listens to console events only. raise() asks the C runtime's own
+  // handlers, whose default action exits at once with status 3.
+  if (const auto handler = g_active_handler.load(std::memory_order_acquire);
+      handler != nullptr) {
+    handler(SIGTERM);
+    return;
+  }
+#endif
+  (void)std::raise(SIGTERM);
 }
 
 void NotifyShutdownHandled() noexcept {

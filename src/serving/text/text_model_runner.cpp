@@ -133,6 +133,7 @@ std::optional<ChatRequest> ConstrainChatRequest(
   if (!request.tools.empty() &&
       request.tool_choice != ChatRequest::ToolChoice::kNone) {
     std::vector<sampling::JsonConstraint::Tool> tools;
+    sampling::JsonConstraint::RequestWork work;
     const bool required =
         request.tool_choice == ChatRequest::ToolChoice::kRequired;
     const auto native_syntax = runner.ToolGrammarSyntax(request);
@@ -149,9 +150,9 @@ std::optional<ChatRequest> ConstrainChatRequest(
       const bool enforce = strict && strict->as_bool();
       auto schema = json::parse(tool.parameters_json);
       auto native = syntax ? sampling::JsonConstraint::ToolParameters(
-                                 schema, enforce, *syntax)
+                                 schema, enforce, *syntax, &work)
                            : sampling::JsonConstraint::ToolParameters(
-                                 schema, enforce, format);
+                                 schema, enforce, format, &work);
       tools.emplace_back(tool.name, std::move(native));
     }
     const bool parallel =
@@ -1649,9 +1650,8 @@ void TextRunnerPool::Request::Advance() {
   impl_->state_reusable = true;
 }
 
-bool TextRunnerPool::Request::greedy_constrained() const noexcept {
-  return impl_ && impl_->sampler.HasConstraint() &&
-         !impl_->sampler.config().uses_random_sampling();
+bool TextRunnerPool::Request::constrained() const noexcept {
+  return impl_ && impl_->sampler.HasConstraint();
 }
 
 TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
@@ -1743,8 +1743,7 @@ TextRunnerPool::Request::CommitMetrics TextRunnerPool::Request::Commit() {
   }
   checkpoint.resize(position);
   // As in Cancel: an unaligned prefill frontier is not kept live. The lease
-  // drops the state after publishing the prompt snapshot, which reads its
-  // positions.
+  // drops the state after publishing the prompt snapshot.
   if (position % impl_->alignment != 0 &&
       position > impl_->lease->cached_tokens() &&
       position <= impl_->prefill_offset) {
@@ -2258,9 +2257,11 @@ bool TextRunnerPool::AlignToLiveFrontier(
     std::shared_ptr<const TextPromptContext>& context,
     const std::vector<std::uint8_t>& selection,
     std::size_t& cache_prefix_tokens, bool chat_template) const {
+  // The limit is exclusive. MaxPromptTokens is below the context, and below the
+  // end of the shared state where that comes first.
   return impl_->component_cache->AlignToLiveFrontier(
-      prompt, context, cache_prefix_tokens,
-      impl_->validated.descriptor.max_context, chat_template, selection);
+      prompt, context, cache_prefix_tokens, MaxPromptTokens() + 1,
+      chat_template, selection);
 }
 
 }  // namespace gufo::server

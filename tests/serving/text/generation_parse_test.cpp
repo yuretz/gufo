@@ -13,11 +13,15 @@
 // stream's final events must equal the whole-response parse.
 //
 // Usage: generation_parse_test CORPUS_FILE_OR_DIR [--exhaustive | --write]
+//        generation_parse_test --unenforced
 // --exhaustive splits and truncates long responses at every byte too, not
 // only at a stride, and does not check the split-dependence counts. --write
 // rewrites the expected files from the current parser; review the diff.
+// --unenforced checks calls whose values fit no declared type instead.
 
 #include "src/serving/text/generation_parse/cpp/generation_parse.hpp"
+
+#include <gufo/generation_parse.h>
 
 #include <algorithm>
 #include <array>
@@ -40,12 +44,22 @@
 
 #include "src/formats/json/cpp/json.hpp"
 #include "src/runtime/constraint/json_constraint.hpp"
+#include "tests/support/ledger_tool_dialect.hpp"
 
 namespace {
 
 using Initial = gufo::server::TextGenerationBackend::InitialOutputState;
 using Choice = gufo::server::ChatRequest::ToolChoice;
-using EventKind = gufo::server::GenerationEvent::Kind;
+// Of GufoGenerationEvent.
+enum class EventKind : std::uint8_t {
+  kReasoningDelta = GUFO_GENERATION_REASONING_DELTA,
+  kContentDelta = GUFO_GENERATION_CONTENT_DELTA,
+  kToolDelta = GUFO_GENERATION_TOOL_DELTA,
+  kFinalReasoning = GUFO_GENERATION_FINAL_REASONING,
+  kFinalContent = GUFO_GENERATION_FINAL_CONTENT,
+  kFinalCall = GUFO_GENERATION_FINAL_CALL,
+  kFinalEnd = GUFO_GENERATION_FINAL_END,
+};
 
 void Expect(bool condition, std::string_view message) {
   if (!condition) {
@@ -54,228 +68,10 @@ void Expect(bool condition, std::string_view message) {
   }
 }
 
-// An invented provider dialect, absent from ToolFormat and distinct from the
-// Qwen, DeepSeek and Gemma framings, with non-JSON value framing:
-// `<<invoke:NAME>>{key:«text»,n:1,o:{k:true},a:[1]}<</invoke>>`.
-constexpr std::string_view kLedgerOpen = "<<invoke:";
-constexpr std::string_view kLedgerClose = "<</invoke>>";
-
-// Reads ledger values into JSON. kShort: the text ends inside the value.
-class LedgerReader {
-public:
-  enum class Read { kOk, kBad, kShort };
-  explicit LedgerReader(std::string_view text, std::size_t pos)
-      : text_(text), pos_(pos) {}
-  [[nodiscard]] std::size_t pos() const { return pos_; }
-  [[nodiscard]] bool AtEnd() const { return pos_ >= text_.size(); }
-  [[nodiscard]] char Peek() const { return text_[pos_]; }
-  void Skip() { ++pos_; }
-  [[nodiscard]] std::string_view Rest() const { return text_.substr(pos_); }
-
-  // A string's text, or its prefix so far when it is still open.
-  Read String(std::string* out) {
-    constexpr std::string_view open = "«", close = "»";
-    if (!Rest().starts_with(open))
-      return Read::kBad;
-    const auto end = text_.find(close, pos_ + open.size());
-    *out = std::string(
-        text_.substr(pos_ + open.size(), end == std::string_view::npos
-                                             ? std::string_view::npos
-                                             : end - pos_ - open.size()));
-    if (end == std::string_view::npos)
-      return Read::kShort;
-    pos_ = end + close.size();
-    return Read::kOk;
-  }
-  Read Key(std::string* out) {
-    if (AtEnd())
-      return Read::kShort;
-    if (Rest().starts_with("«"))
-      return String(out);
-    const auto end = text_.find(':', pos_);
-    if (end == std::string_view::npos)
-      return Read::kShort;
-    *out = std::string(text_.substr(pos_, end - pos_));
-    if (out->empty() || out->find_first_of("{}[],") != std::string::npos)
-      return Read::kBad;
-    pos_ = end;
-    return Read::kOk;
-  }
-  Read Value(gufo::json::Value* out, int depth = 0) {
-    if (AtEnd())
-      return Read::kShort;
-    if (depth > 16)
-      return Read::kBad;
-    if (Rest().starts_with("«")) {
-      std::string text;
-      const auto read = String(&text);
-      *out = gufo::json::Value(std::move(text));
-      return read;
-    }
-    if (Peek() == '{' || Peek() == '[') {
-      const bool object = Peek() == '{';
-      const char end = object ? '}' : ']';
-      *out = object ? gufo::json::Value::object() : gufo::json::Value::array();
-      Skip();
-      if (AtEnd())
-        return Read::kShort;
-      if (Peek() == end) {
-        Skip();
-        return Read::kOk;
-      }
-      while (true) {
-        std::string key;
-        if (object) {
-          if (const auto read = Key(&key); read != Read::kOk)
-            return read;
-          if (AtEnd())
-            return Read::kShort;
-          if (Peek() != ':')
-            return Read::kBad;
-          Skip();
-        }
-        gufo::json::Value item;
-        if (const auto read = Value(&item, depth + 1); read != Read::kOk)
-          return read;
-        if (object)
-          (*out)[key] = std::move(item);
-        else
-          out->push_back(std::move(item));
-        if (AtEnd())
-          return Read::kShort;
-        if (Peek() == end) {
-          Skip();
-          return Read::kOk;
-        }
-        if (Peek() != ',')
-          return Read::kBad;
-        Skip();
-      }
-    }
-    // A scalar ends at the next structural byte.
-    const auto end = text_.find_first_of(",}]", pos_);
-    if (end == std::string_view::npos)
-      return Read::kShort;
-    try {
-      *out = gufo::json::parse(text_.substr(pos_, end - pos_));
-    } catch (...) {
-      return Read::kBad;
-    }
-    if (out->is_string() || out->is_object() || out->is_array())
-      return Read::kBad;
-    pos_ = end;
-    return Read::kOk;
-  }
-
-private:
-  std::string_view text_;
-  std::size_t pos_;
-};
-
-void ScanLedgerToolCalls(
-    std::string_view text, std::span<const std::string_view> markers,
-    std::vector<gufo::ext::ScannedToolCall>* calls,
-    std::vector<std::pair<std::size_t, std::size_t>>* spans, bool partial) {
-  Expect(markers.size() == 1 && markers.front() == kLedgerOpen,
-         "the scanner receives its own markers");
-  using Read = LedgerReader::Read;
-  std::size_t cursor = 0;
-  while ((cursor = text.find(kLedgerOpen, cursor)) != std::string_view::npos) {
-    const auto begin = cursor;
-    gufo::ext::ScannedToolCall call;
-    const auto name_end = text.find(">>", begin + kLedgerOpen.size());
-    if (name_end == std::string_view::npos)
-      return;  // Nothing is known until the name ends.
-    call.name = std::string(text.substr(begin + kLedgerOpen.size(),
-                                        name_end - begin - kLedgerOpen.size()));
-    LedgerReader reader(text, name_end + 2);
-    // Top-level members are read one at a time so a partial call reports the
-    // members already closed and a string still open.
-    const auto members = [&]() -> Read {
-      if (reader.AtEnd())
-        return Read::kShort;
-      if (reader.Peek() != '{')
-        return Read::kBad;
-      reader.Skip();
-      if (!reader.AtEnd() && reader.Peek() == '}') {
-        reader.Skip();
-        return Read::kOk;
-      }
-      while (true) {
-        std::string key;
-        if (const auto read = reader.Key(&key); read != Read::kOk)
-          return read;
-        if (reader.AtEnd())
-          return Read::kShort;
-        if (reader.Peek() != ':')
-          return Read::kBad;
-        reader.Skip();
-        gufo::json::Value value;
-        const auto read = reader.Value(&value);
-        if (read == Read::kShort && value.is_string() && partial)
-          call.unfinished = gufo::ext::ScannedToolArgument{
-              .name = key, .value = value.get_str(), .is_string = true};
-        if (read != Read::kOk)
-          return read;
-        if (reader.AtEnd())
-          return Read::kShort;
-        if (reader.Peek() != ',' && reader.Peek() != '}')
-          return Read::kBad;
-        call.arguments.push_back(
-            {.name = key,
-             .value = value.is_string() ? value.get_str() : value.dump(),
-             .is_string = value.is_string()});
-        reader.Skip();
-        if (text[reader.pos() - 1] == '}')
-          return Read::kOk;
-      }
-    };
-    auto read = members();
-    if (read == Read::kOk) {
-      const auto rest = reader.Rest();
-      if (rest.starts_with(kLedgerClose)) {
-        call.valid = call.complete = true;
-        cursor = reader.pos() + kLedgerClose.size();
-        if (spans)
-          spans->emplace_back(begin, cursor);
-        calls->push_back(std::move(call));
-        continue;
-      }
-      read = kLedgerClose.starts_with(rest) ? Read::kShort : Read::kBad;
-    }
-    // Only a call later text could still complete is reported unfinished; a
-    // malformed one is rejected outright.
-    if (read == Read::kShort && partial)
-      calls->push_back(std::move(call));
-    return;
-  }
-}
-
-gufo::sampling::JsonConstraint::ToolSyntax LedgerSyntax() {
-  return {
-      .open = std::string(kLedgerOpen),
-      .name_suffix = ">>",
-      .close = std::string(kLedgerClose),
-      .name_delimiters = ">",
-      .values = {.string_open = "«",
-                 .string_close = "»",
-                 .bare_keys = true,
-                 .whitespace = false,
-                 .sorted_keys = true},
-      .reasoning_header = true,
-  };
-}
-
-void RegisterLedgerToolDialect() {
-  gufo::ext::RegisterToolDialect({
-      .markers = {kLedgerOpen},
-      .reasoning_markers = {kLedgerOpen},
-      .closers = {kLedgerClose},
-      .scan_tool_calls = &ScanLedgerToolCalls,
-      .id = "ledger",
-      .syntax = LedgerSyntax(),
-  });
-}
+using gufo::test::kLedgerClose;
+using gufo::test::kLedgerOpen;
+using gufo::test::LedgerSyntax;
+using gufo::test::RegisterLedgerToolDialect;
 
 // A tagged dialect whose values carry no type, as MiniMax-M3.1's
 // `<days>3</days>`: <<tag:NAME>><KEY>VALUE</KEY>...<</tag>>, with nested
@@ -437,6 +233,7 @@ struct Setup {
   std::vector<gufo::tokenization::ChatTool> tools;
   bool track_spans{false};
   bool buffered{false};
+  bool unenforced{false};
 };
 
 struct Case {
@@ -614,10 +411,12 @@ std::string Show(const Event& event) {
 }
 
 gufo::server::GenerationSetup Production(const Setup& setup) {
+  auto markup = gufo::server::SelectGenerationMarkup(setup.dialect);
+  markup.unenforced_values = setup.unenforced;
   return {
       .initial = setup.initial,
       .reasoning = setup.reasoning,
-      .markup = gufo::server::SelectGenerationMarkup(setup.dialect),
+      .markup = markup,
       .response_format = setup.response_format,
       .constrained_tools = setup.constrained_tools,
       .tool_choice = setup.choice,
@@ -627,73 +426,74 @@ gufo::server::GenerationSetup Production(const Setup& setup) {
   };
 }
 
-Outcome Unsatisfied(const gufo::server::TextGenerationError& error) {
-  return std::string_view(error.what()).find("complete") !=
-                 std::string_view::npos
-             ? Outcome::kNotCompleted
-             : Outcome::kNotProduced;
+// What the C callbacks of a run fill.
+struct Receiver {
+  Run run;
+  bool completed{true};
+
+  static int Receive(void* context, const GufoGenerationEvent* raw) noexcept {
+    const auto text = [](GufoGenerationBytes bytes) {
+      return std::string(reinterpret_cast<const char*>(bytes.data), bytes.len);
+    };
+    auto& self = *static_cast<Receiver*>(context);
+    if (raw->kind == GUFO_GENERATION_UNSATISFIED) {
+      self.completed = raw->complete == 0;
+      return 0;
+    }
+    Event event{.kind = static_cast<EventKind>(raw->kind),
+                .text = text(raw->text),
+                .name = text(raw->name),
+                .arguments = text(raw->arguments),
+                .index = raw->index,
+                .begin = raw->begin != 0,
+                .complete = raw->complete != 0,
+                .hide_tool_markup = raw->hide_tool_markup != 0};
+    for (const auto& span : std::span(raw->spans, raw->span_count))
+      event.spans.push_back({span.begin, span.size});
+    self.run.events.push_back(std::move(event));
+    return 0;
+  }
+};
+
+Run Drive(const Setup& setup, const std::vector<std::string_view>& pieces,
+          bool streamed, bool enforce_required, bool interrupted) {
+  const auto production = Production(setup);
+  const gufo::server::GenerationParse parse(production);
+  std::vector<GufoGenerationBytes> views;
+  for (const auto piece : pieces)
+    views.push_back(
+        {reinterpret_cast<const std::uint8_t*>(piece.data()), piece.size()});
+  Receiver receiver;
+  const auto status = gufo_generation_parse(
+      &parse.config(), views.data(), views.size(), streamed, enforce_required,
+      interrupted, &Receiver::Receive, &receiver);
+  parse.Rethrow();
+  switch (status) {
+    case GUFO_GENERATION_COMPLETE:
+      break;
+    case GUFO_GENERATION_TOOL_CHOICE_UNSATISFIED:
+      receiver.run.outcome =
+          receiver.completed ? Outcome::kNotProduced : Outcome::kNotCompleted;
+      break;
+    case GUFO_GENERATION_UNSAFE_STREAM:
+      receiver.run.outcome = Outcome::kUnsafeStream;
+      break;
+    default:
+      Expect(false, "the parser runs");
+  }
+  return std::move(receiver.run);
 }
 
 // Streams `pieces` as the Chat, Responses and Messages handlers do, then
 // finishes with enforce_required = !interrupted.
 Run Stream(const Setup& setup, const std::vector<std::string_view>& pieces,
            bool interrupted) {
-  Run run;
-  gufo::server::GenerationStream parser(Production(setup));
-  const gufo::server::GenerationEventFn record =
-      [&](const gufo::server::GenerationEvent& event) {
-        run.events.push_back({
-            .kind = event.kind,
-            .text = std::string(event.text),
-            .name = std::string(event.name),
-            .arguments = std::string(event.arguments),
-            .spans = {event.spans.begin(), event.spans.end()},
-            .index = event.index,
-            .begin = event.begin,
-            .complete = event.complete,
-            .hide_tool_markup = event.hide_tool_markup,
-        });
-        return true;
-      };
-  try {
-    for (const auto piece : pieces)
-      Expect(parser.Feed(piece, record), "the parser streams every piece");
-    Expect(parser.Finish(!interrupted, interrupted, record),
-           "the parser finishes");
-  } catch (const gufo::server::TextGenerationError& error) {
-    run.outcome = Unsatisfied(error);
-  } catch (const std::runtime_error& error) {
-    Expect(std::string_view(error.what()) ==
-               "streamed tool call did not complete safely",
-           error.what());
-    run.outcome = Outcome::kUnsafeStream;
-  }
-  return run;
+  return Drive(setup, pieces, true, !interrupted, interrupted);
 }
 
-// Parses a whole response as the buffered Chat handler does, in the order
-// of a stream's final events.
+// Parses a whole response as the buffered Chat handler does.
 Run Parse(const Setup& setup, std::string_view text, bool enforce_required) {
-  Run run;
-  try {
-    const auto parsed = gufo::server::ParseGeneratedText(
-        Production(setup), text, enforce_required);
-    run.events.push_back(
-        {.kind = EventKind::kFinalReasoning, .text = parsed.reasoning});
-    run.events.push_back({.kind = EventKind::kFinalContent,
-                          .text = parsed.text,
-                          .spans = parsed.spans});
-    for (std::size_t index = 0; index < parsed.calls.size(); ++index)
-      run.events.push_back({.kind = EventKind::kFinalCall,
-                            .name = parsed.calls[index].name,
-                            .arguments = parsed.calls[index].arguments,
-                            .index = index});
-    run.events.push_back({.kind = EventKind::kFinalEnd,
-                          .hide_tool_markup = parsed.hide_tool_markup});
-  } catch (const gufo::server::TextGenerationError& error) {
-    run.outcome = Unsatisfied(error);
-  }
-  return run;
+  return Drive(setup, {text}, false, enforce_required, false);
 }
 
 // What Assembled leaves out, for the explanations below.
@@ -1074,6 +874,203 @@ void Check(const gufo::json::Value& results, const gufo::json::Value* expected,
     totals.failures.push_back(name + ": expected results have other members");
 }
 
+// The final calls of `run` as `NAME ARGUMENTS` lines.
+std::string FinalCalls(const Run& run) {
+  std::string out;
+  for (const auto& event : run.events)
+    if (event.kind == EventKind::kFinalCall)
+      out += event.name + " " + event.arguments + "\n";
+  return out;
+}
+
+// A runner without a grammar (GenerationMarkup::unenforced_values): in every
+// dialect a call whose value fits none of its declared types arrives as the
+// model wrote it, whole and at every split. With a grammar the same text still
+// loses the call.
+void CheckUnenforced() {
+  const std::string schema = R"({"type":"object","properties":{
+      "name":{"type":"string"},"count":{"type":"integer"},
+      "ratio":{"type":"number"},"on":{"type":"boolean"},
+      "items":{"type":"array","items":{"type":"integer"}},
+      "opts":{"type":"object","properties":{"n":{"type":"integer"}}},
+      "size":{"enum":[1,2]}},"required":["name"]})";
+  struct Row {
+    std::string key;
+    std::string value;
+    // The arguments where the tags carry no type and where they do; the
+    // latter empty when that dialect cannot spell the value.
+    std::string untyped;
+    std::string typed;
+    // The value fits the schema as far as the parser checks it.
+    bool fits{false};
+  };
+  const std::vector<Row> rows{
+      {"count", "1.5", R"({"count":1.5})", R"({"count":1.5})"},
+      {"count", "1.50", R"({"count":1.50})", R"({"count":1.50})"},
+      {"count", "null", R"({"count":null})", R"({"count":null})"},
+      {"count", "true", R"({"count":true})", R"({"count":true})"},
+      {"count", "many", R"({"count":"many"})", ""},
+      {"count", "", R"({"count":""})", ""},
+      {"count", "1.2.3", R"({"count":"1.2.3"})", ""},
+      {"on", "1234567890123456789012345", R"({"on":1234567890123456789012345})",
+       R"({"on":1234567890123456789012345})"},
+      {"on", "-0", R"({"on":-0})", R"({"on":-0})"},
+      {"on", "1E5", R"({"on":1E5})", R"({"on":1E5})"},
+      // Gufo's JSON reader has no such number, so it stays text.
+      {"count", "1e400", R"({"count":"1e400"})", ""},
+      {"items", R"({"a":[1.50,{"b":null}]})",
+       R"({"items":{"a":[1.50,{"b":null}]}})", ""},
+      {"items", "[1, 2", R"({"items":"[1, 2"})", ""},
+      {"opts", "[1,[2.0]]", R"({"opts":[1,[2.0]]})", R"({"opts":[1,[2.0]]})"},
+      {"opts", R"({"n": 1,})", R"({"opts":"{\"n\": 1,}"})", ""},
+      {"size", "null", R"({"size":null})", R"({"size":null})"},
+      // Read as before: a fitting value, a missing required argument (all
+      // rows but one), an unknown one, and nested values, which the parser
+      // never checked.
+      {"count", "3", R"({"count":3})", R"({"count":3})", true},
+      {"extra", "x", R"({"extra":"x"})", "", true},
+      {"items", R"(["a",1.50])", R"({"items":["a",1.50]})", "", true},
+  };
+  const auto call = [](std::string_view dialect, const std::string& key,
+                       const std::string& value) {
+    if (dialect == "ledger")
+      return std::string(kLedgerOpen) + "f>>{" + key + ":" + value + "}" +
+             std::string(kLedgerClose);
+    if (dialect == "tagged")
+      return std::string(kTagOpen) + "f>><" + key + ">" + value + "</" + key +
+             ">" + std::string(kTagClose);
+    return "<tool_call>\n<function=f>\n<parameter=" + key + ">\n" + value +
+           "\n</parameter>\n</function>\n</tool_call>";
+  };
+  std::size_t runs = 0;
+  // JSON packages (Hermes) read Qwen's tags too; their own calls are JSON.
+  for (const std::string dialect : {"qwen", "json", "ledger", "tagged"}) {
+    for (const auto& row : rows) {
+      const auto& want = dialect == "ledger" ? row.typed : row.untyped;
+      if (want.empty())
+        continue;
+      const auto text = "Ordering. " + call(dialect, row.key, row.value);
+      for (const bool constrained : {false, true}) {
+        // A call the dialect's registered syntax opens is read alike in the
+        // tool-only mode and outside it.
+        Setup setup{.dialect = dialect,
+                    .reasoning = {"<think>", "</think>"},
+                    .constrained_tools = constrained,
+                    .tools = {{.name = "f", .parameters_json = schema}},
+                    .unenforced = true};
+        const auto label = dialect + (constrained ? " constrained " : " ") +
+                           row.key + "=" + row.value;
+        const auto expect_call = [&](const Run& run, const std::string& how) {
+          ++runs;
+          Expect(run.outcome == Outcome::kComplete &&
+                     FinalCalls(run) == "f " + want + "\n",
+                 label + " (" + how + "): " + Json(run).dump());
+          std::string content;
+          for (const auto& event : run.events)
+            if (event.kind == EventKind::kFinalContent)
+              content = event.text;
+          Expect(content.find('<') == std::string::npos,
+                 label + " leaves no markup in the content: " + content);
+        };
+        expect_call(Parse(setup, text, true), "whole");
+        const auto streamed = [&](const std::vector<std::string_view>& pieces,
+                                  const std::string& how) {
+          const auto run = Stream(setup, pieces, false);
+          expect_call(run, how);
+          std::string arguments;
+          bool complete = false;
+          for (const auto& event : run.events) {
+            if (event.kind != EventKind::kToolDelta)
+              continue;
+            arguments += event.arguments;
+            complete = event.complete;
+          }
+          Expect(complete && arguments == want,
+                 label + " (" + how + ") streams " + arguments);
+        };
+        const std::string_view view(text);
+        std::vector<std::string_view> bytes;
+        for (std::size_t i = 0; i < view.size(); ++i)
+          bytes.push_back(view.substr(i, 1));
+        streamed({view}, "one piece");
+        streamed(bytes, "bytes");
+        for (std::size_t at = 1; at < view.size(); ++at)
+          streamed({view.substr(0, at), view.substr(at)},
+                   "split " + std::to_string(at));
+        setup.buffered = true;
+        streamed(bytes, "buffered");
+        setup.buffered = false;
+
+        // Under a grammar nothing changes.
+        setup.unenforced = false;
+        const auto strict = Parse(setup, text, true);
+        const auto stream = Stream(setup, bytes, false);
+        // The untyped dialect's scanner calls such text a string, which was
+        // always kept.
+        const bool kept =
+            row.fits || (dialect == "tagged" && !ParsesAsJson(row.value));
+        Expect(FinalCalls(strict) == (kept ? "f " + want + "\n" : ""),
+               label + " with a grammar: " + Json(strict).dump());
+        Expect((stream.outcome == Outcome::kComplete) ==
+                   (kept || dialect == "json"),
+               label + " streamed with a grammar: " + Json(stream).dump());
+      }
+    }
+  }
+  // A Hermes call's JSON was never checked against the schema.
+  Setup hermes{.dialect = "json",
+               .reasoning = {"<think>", "</think>"},
+               .tools = {{.name = "f", .parameters_json = schema}}};
+  for (const bool unenforced : {false, true}) {
+    hermes.unenforced = unenforced;
+    Expect(FinalCalls(Parse(hermes,
+                            R"(<tool_call>{"name":"f","arguments":)"
+                            R"({"count":1.50,"on":null}}</tool_call>)",
+                            true)) == "f {\"count\":1.50,\"on\":null}\n",
+           "a JSON call keeps its values");
+    // Neither its broken JSON nor an undeclared tool makes a call.
+    Expect(
+        FinalCalls(
+            Parse(
+                hermes,
+                R"(<tool_call>{"name":"f","arguments":{"count":}}</tool_call>)",
+                true))
+            .empty(),
+        "a broken JSON call has no arguments to deliver");
+  }
+  Setup several{.dialect = "qwen",
+                .reasoning = {"<think>", "</think>"},
+                .tools = {{.name = "f", .parameters_json = schema}},
+                .unenforced = true};
+  const auto two =
+      call("qwen", "count", "1.5") + "\n" + call("qwen", "name", "42");
+  Expect(FinalCalls(Parse(several, two, true)) ==
+             "f {\"count\":1.5}\nf {\"name\":\"42\"}\n",
+         "the call after a kept one is read");
+  // A string schema whose enum lists no string streams its value as text
+  // before the value is complete, so the finished value stays text too.
+  auto odd = several;
+  odd.tools.front().parameters_json =
+      R"({"type":"object","properties":{"v":{"type":"string","enum":[]}}})";
+  const auto text = call("qwen", "v", "5");
+  std::vector<std::string_view> bytes;
+  for (std::size_t i = 0; i < text.size(); ++i)
+    bytes.push_back(std::string_view(text).substr(i, 1));
+  for (const auto& run : {Parse(odd, text, true), Stream(odd, bytes, false)})
+    Expect(run.outcome == Outcome::kComplete &&
+               FinalCalls(run) == "f {\"v\":\"5\"}\n",
+           "a streamed string stays one: " + Json(run).dump());
+  // Two values of one argument leave no safe choice, streamed or not.
+  Expect(FinalCalls(Parse(several,
+                          "<tool_call>\n<function=f>\n<parameter=count>\n1.5\n"
+                          "</parameter>\n<parameter=count>\n2.5\n</parameter>\n"
+                          "</function>\n</tool_call>",
+                          true))
+             .empty(),
+         "a repeated argument with another value still loses the call");
+  std::cout << runs << " runs without a grammar keep their calls\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1081,6 +1078,10 @@ int main(int argc, char** argv) {
          "usage: generation_parse_test CORPUS [--exhaustive | --write]");
   RegisterLedgerToolDialect();
   RegisterTaggedToolDialect();
+  if (std::string_view(argv[1]) == "--unenforced") {
+    CheckUnenforced();
+    return 0;
+  }
   const std::string_view mode = argc > 2 ? argv[2] : "";
   exhaustive = mode == "--exhaustive";
   const bool write = mode == "--write";

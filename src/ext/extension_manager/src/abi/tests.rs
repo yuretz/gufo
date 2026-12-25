@@ -4,7 +4,8 @@
 
 use super::types::*;
 use super::*;
-use crate::host::env;
+use crate::model::Found;
+use gufo_testing::{TempDir, env};
 use std::ffi::{c_int, c_void};
 use std::ptr;
 
@@ -20,6 +21,8 @@ struct State {
     entries: Vec<Vec<u8>>,
     /// The `replace` calls of `model_resolve_arguments`.
     replaced: Vec<(usize, Vec<u8>)>,
+    /// Its `component` calls: option, path and whether the file exists.
+    components: Vec<(Vec<u8>, Vec<u8>, bool)>,
     /// `entry` answers this.
     stop: c_int,
 }
@@ -104,6 +107,7 @@ fn table(state: &mut State) -> GufoExtensionHost {
         canonical: None,
         copy_source: None,
         lock_store: None,
+        unlock_stores: None,
         find_executable: None,
         run: None,
         module_build_id: None,
@@ -178,19 +182,18 @@ fn host_statuses_reach_the_caller() {
 
     // A missing callback the command needs is a caller bug.
     let _env = env::lock();
-    let root = crate::fs::scratch("abi-missing");
+    let root = TempDir::new("abi-missing");
     env::set("GUFO_EXTENSIONS_DIR", Some(&root));
     let mut state = State::default();
     let host = table(&mut state);
     assert_eq!(run(&[b"remove", b"x"], &host).0, GufoExtensionStatus::Internal);
     env::set("GUFO_EXTENSIONS_DIR", None);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn store_read_reports_the_directory_then_entries() {
     let _env = env::lock();
-    let root = crate::fs::scratch("abi-store");
+    let root = TempDir::new("abi-store");
     env::set("GUFO_EXTENSIONS_DIR", Some(&root));
     let call = |state: &mut State| {
         let config = config(b".so");
@@ -233,7 +236,6 @@ fn store_read_reports_the_directory_then_entries() {
     };
     assert_eq!(status, GufoExtensionStatus::Internal);
     env::set("GUFO_EXTENSIONS_DIR", None);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -257,7 +259,7 @@ fn model_run_checks_like_extension_run() {
 
     // `list` needs the model sources, which this table leaves out.
     let _env = env::lock();
-    let root = crate::fs::scratch("abi-model");
+    let root = TempDir::new("abi-model");
     env::set("GUFO_MODELS_DIR", Some(&root));
     env::set("GUFO_EXTENSIONS_DIR", Some(&root.join("extensions")));
     // SAFETY: as above.
@@ -265,30 +267,36 @@ fn model_run_checks_like_extension_run() {
     assert_eq!(result.0, GufoExtensionStatus::Internal);
     env::set("GUFO_MODELS_DIR", None);
     env::set("GUFO_EXTENSIONS_DIR", None);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn resolve_arguments_reports_each_replacement() {
     let _env = env::lock();
-    let root = crate::fs::scratch("abi-arguments");
+    let root = TempDir::new("abi-arguments");
     env::set("GUFO_MODELS_DIR", Some(&root));
     env::set("GUFO_EXTENSIONS_DIR", Some(&root.join("extensions")));
     std::fs::write(
         root.join("installed.json"),
-        br#"{"schema":1,"models":[{"id":"m","components":[{"option":"--model","entry":"a/b"}]}]}"#,
+        br#"{"schema":1,"models":[{"id":"m","components":[{"option":"--model","entry":"a/b"},{"option":"--dflash-model","entry":"d.gguf"},{"option":"--mmproj","entry":"p.gguf"}]},{"id":"r","source":"o/r","components":[{"option":"--model","entry":"w.gguf"},{"option":"--mmproj","entry":"p.gguf"}]}]}"#,
     )
     .unwrap();
+    std::fs::create_dir_all(root.join("m")).unwrap();
+    std::fs::write(root.join("m").join("d.gguf"), b"").unwrap();
     let call = |state: &mut State, args: &[&[u8]]| {
         let (config, host) = (config(b".so"), table(state));
-        let mut replaced = Vec::new();
+        let (mut replaced, mut components) = (Vec::new(), Vec::new());
         // SAFETY: every pointer is valid for the call.
         let result = unsafe {
-            model_resolve_arguments(args, &config, &host, &mut |index, value| {
-                replaced.push((index, value.to_vec()));
+            model_resolve_arguments(args, &config, &host, false, &mut |found| match found {
+                Found::Replace(index, value) => replaced.push((index, value.to_vec())),
+                Found::Component(c) => {
+                    components.push((c.option.to_vec(), c.path.to_vec(), c.present))
+                }
+                Found::Missing(model) => panic!("{model:?}"),
             })
         };
         state.replaced = replaced;
+        state.components = components;
         result
     };
     let args: [&[u8]; 8] = [b"gufo", b"serve", b"--model", b"m", b"-m", b"x", b"--model=m", b"-m"];
@@ -297,6 +305,33 @@ fn resolve_arguments_reports_each_replacement() {
     let path = crate::fs::bytes(&root.join("m").join("a").join("b")).to_vec();
     let prefixed = [&b"--model="[..], &path].concat();
     assert_eq!(state.replaced, [(3, path.clone()), (6, prefixed)]);
+    // The last `--model` reports its other components; p.gguf is missing.
+    let dflash = (
+        b"--dflash-model".to_vec(),
+        crate::fs::bytes(&root.join("m").join("d.gguf")).to_vec(),
+        true,
+    );
+    let mmproj =
+        (b"--mmproj".to_vec(), crate::fs::bytes(&root.join("m").join("p.gguf")).to_vec(), false);
+    assert_eq!(state.components, [dflash, mmproj]);
+    // Another model's components never join the one that runs.
+    let path = crate::fs::bytes(&root.join("installed.json")).to_vec();
+    for last in [&path[..], b"r"] {
+        let mut state = State::default();
+        let args: [&[u8]; 6] = [b"gufo", b"serve", b"--model", b"m", b"--model", last];
+        assert_eq!(call(&mut state, &args).0, GufoExtensionStatus::Ok);
+        assert!(
+            !state.replaced.is_empty() && state.components.is_empty(),
+            "{:?}",
+            state.components
+        );
+    }
+    // A resolved model's runner finds its own files.
+    let mut state = State::default();
+    let resolved: [&[u8]; 4] = [b"gufo", b"serve", b"-m", b"r"];
+    assert_eq!(call(&mut state, &resolved).0, GufoExtensionStatus::Ok);
+    assert_eq!(state.replaced.len(), 1);
+    assert!(state.components.is_empty());
     // A reference asks for the model sources, which this table leaves out.
     let mut state = State::default();
     let reference: [&[u8]; 4] = [b"gufo", b"serve", b"-m", b"a/b"];
@@ -310,11 +345,10 @@ fn resolve_arguments_reports_each_replacement() {
         let mut state = State::default();
         let args: [&[u8]; 4] = [b"gufo", skipped, b"--model", b"m"];
         assert_eq!(call(&mut state, &args).0, GufoExtensionStatus::Ok);
-        assert!(state.replaced.is_empty());
+        assert!(state.replaced.is_empty() && state.components.is_empty());
     }
     env::set("GUFO_MODELS_DIR", None);
     env::set("GUFO_EXTENSIONS_DIR", None);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 unsafe extern "C" fn space(_: *mut c_void, _: GufoExtensionBytes, bytes: *mut u64) -> c_int {
@@ -360,7 +394,7 @@ fn hub_exports_answer_through_sinks() {
     assert_eq!(status, GufoExtensionStatus::Internal);
 
     // A fetch of nothing needs no transfer, and a broken item is refused.
-    let root = crate::fs::scratch("abi-fetch");
+    let root = TempDir::new("abi-fetch");
     let mut host = table(&mut state);
     host.available_space = Some(space);
     let store = GufoExtensionBytes::new(crate::fs::bytes(&root));
@@ -382,5 +416,4 @@ fn hub_exports_answer_through_sinks() {
         gufo_model_fetch(broken.as_ptr(), 1, store, 4, 1 << 20, &config, &host, some_sink, context)
     };
     assert_eq!(status, GufoExtensionStatus::Internal);
-    let _ = std::fs::remove_dir_all(root);
 }

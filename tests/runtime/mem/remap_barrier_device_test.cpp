@@ -6,7 +6,7 @@
 // alone left most addresses on their old pages; the translation flush,
 // which the barrier runs without idle time, must settle every one, for
 // kernels, runtime copies and the copy engine. The busy process is this
-// binary run with --busy.
+// binary run with --busy, through the same ELF loader invocation if any.
 #include "src/runtime/hip/remap_barrier_device.hpp"
 
 #include <hip/hip_runtime.h>
@@ -24,9 +24,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "src/runtime/hip/copy_engine.hpp"
 #include "src/runtime/mem/remap_barrier.hpp"
+#include "tests/support/self_command.hpp"
 
 extern char** environ;
 
@@ -212,7 +215,7 @@ struct Pages {
 };
 
 // Starts this binary with --busy and waits until its kernels run.
-pid_t StartBusy(const char* self) {
+pid_t StartBusy(std::vector<std::string> command) {
   int ready[2];
   if (pipe(ready) != 0) {
     std::perror("pipe");
@@ -222,12 +225,15 @@ pid_t StartBusy(const char* self) {
   posix_spawn_file_actions_init(&actions);
   posix_spawn_file_actions_adddup2(&actions, ready[1], STDOUT_FILENO);
   posix_spawn_file_actions_addclose(&actions, ready[0]);
-  char busy[] = "--busy";
-  char seconds[] = "60";
-  char* argv[] = {const_cast<char*>(self), busy, seconds, nullptr};
+  command.push_back("--busy");
+  command.push_back("60");
+  std::vector<char*> argv;
+  for (std::string& word : command)
+    argv.push_back(word.data());
+  argv.push_back(nullptr);
   pid_t child = 0;
-  const int spawned =
-      posix_spawn(&child, self, &actions, nullptr, argv, environ);
+  const int spawned = posix_spawn(&child, "/proc/self/exe", &actions, nullptr,
+                                  argv.data(), environ);
   posix_spawn_file_actions_destroy(&actions);
   close(ready[1]);
   if (spawned != 0) {
@@ -269,7 +275,12 @@ int main(int argc, char** argv) {
   const auto before = RemapBarrier::Stats();
   // The flush alone, with no idle time before it.
   const Old quiet = pages.Remaps(kBatches, set);
-  const pid_t busy = StartBusy("/proc/self/exe");
+  const std::vector<std::string> self = gufo::testing::SelfCommand(argc);
+  if (self.empty()) {
+    std::fprintf(stderr, "cannot read /proc/self/cmdline\n");
+    return 1;
+  }
+  const pid_t busy = StartBusy(self);
   // Without the flush the idle time decides; on a driver with the gap most
   // batches stay old beside the busy process. Reported, not checked: a
   // fixed driver settles them as well.

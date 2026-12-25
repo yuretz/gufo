@@ -868,9 +868,10 @@ class FunctionalRunnerTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.run_cache_growth(missing_reasoning=True)
 
-    def run_cache_concurrency(self, regress=None):
+    def run_cache_concurrency(self, regress=None, late=None):
         import re
         import threading
+        import time
         lock, seen, previous, requests = threading.Lock(), set(), {}, []
 
         def tokens(messages):
@@ -884,8 +885,12 @@ class FunctionalRunnerTest(unittest.TestCase):
             total = tokens(messages)
             cold = body.get("extra_body", {}).get("cache_prompt") is False
             key = json.dumps(messages)
+            if late and messages[-1]["content"].startswith(late):
+                time.sleep(.060)
             with lock:
                 requests.append(json.loads(json.dumps(body)))
+                with server_log.open("a") as log:
+                    log.write("event=received method=POST path=/v1/chat/completions body_bytes=1\n")
                 cached, wait = 0, 0.0
                 if cold:
                     pass
@@ -917,8 +922,11 @@ class FunctionalRunnerTest(unittest.TestCase):
                 super(Checks, inner).__setitem__(label, value)
 
         checks = Checks()
-        with contextlib.redirect_stderr(io.StringIO()):
-            check_cache_concurrency(None, "fixture", checks, chat_result, 4,
+        with tempfile.TemporaryDirectory() as directory, \
+                contextlib.redirect_stderr(io.StringIO()):
+            server_log = Path(directory) / "server.log"
+            server_log.touch()
+            check_cache_concurrency(None, "fixture", checks, chat_result, 4, server_log,
                                     abandon=lambda client, body, delay: None)
         return requests, checks
 
@@ -936,7 +944,8 @@ class FunctionalRunnerTest(unittest.TestCase):
         self.assertTrue(cold and all(body["temperature"] == 0 for body in cold))
 
     def test_cache_concurrency_admits_distinct_tasks_in_a_fixed_order(self):
-        requests, _ = self.run_cache_concurrency()
+        # The first request reaches the server late, and the others still follow it.
+        requests, _ = self.run_cache_concurrency(late="Task 0.")
         tasks = [body["messages"][-1]["content"] for body in requests
                  if body["messages"][0]["content"].startswith("Session label: cache_concurrency_fanout\n")
                  and not body.get("extra_body", {}).get("cache_prompt") is False]
@@ -1385,18 +1394,10 @@ class FunctionalRunnerTest(unittest.TestCase):
             prepare("off", 7, 4)
             with self.assertRaisesRegex(ValueError, "AR request"):
                 functional.execution_coverage(root, "off")
-            # Without a drafter, a greedy constrained request verifies forced
-            # tokens; a sampled one keeps one-token steps.
-            prepare("off", 7, 4, constrained=True)
-            functional.execution_coverage(root, "off")
-            prepare("off", 7, 4, constrained=True, greedy=False)
-            with self.assertRaisesRegex(ValueError, "AR request"):
+            # Without a drafter, a constrained request verifies forced tokens.
+            for greedy in (True, False, None):
+                prepare("off", 7, 4, constrained=True, greedy=greedy)
                 functional.execution_coverage(root, "off")
-            # A request without a temperature follows the server defaults.
-            prepare("off", 7, 4, constrained=True, greedy=None)
-            with self.assertRaisesRegex(ValueError, "AR request"):
-                functional.execution_coverage(root, "off")
-            functional.execution_coverage(root, "off", {"temperature": 0.0})
             # Other drafterless runners keep one-token steps for every request.
             prepare("off", 7, 4, constrained=True, forced_spans=False)
             with self.assertRaisesRegex(ValueError, "AR request"):

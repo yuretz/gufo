@@ -12,7 +12,9 @@ gufo bench --model "$MODEL" --n-prompt 2048 --n-gen 128
 
 `--n-prompt`, `--n-gen` and `--n-depth` (tokens already in the context) take
 comma-separated lists: each prompt length and each generation length is a
-separate test, run at each depth. Also:
+separate test, run at each depth. An installed model's ID drafts with its
+installed drafter; add `--speculative off` to measure one token per step.
+Also:
 
 - `--repetitions N`: measure each combination N times, 1 by default.
 - `--concurrency n,n,...`: simultaneous requests, 1 to 8. Prefill speed is
@@ -21,7 +23,8 @@ separate test, run at each depth. Also:
   measure their concurrent requests with the serving benchmark.
 - `--validate-prefill N`: also prefill the first N prompt tokens in one batch
   and one token at a time, compare the logits, and fail when they disagree.
-- `--verbose`: print timings in detail, with the latency breakdown.
+- `--verbose`: print timings in detail, with the latency breakdown. NemoChonk
+  Nano, Inkling 2 Mini and Loom packages print the engine's log instead.
 
 `gufo eval` sends a pinned set of questions to a running server and grades the
 answers, to check that a setup gives correct results as well as fast ones.
@@ -41,7 +44,9 @@ other commands do.
 
 `gufo diagnose` checks your setup; `--section` limits it to `inventory`,
 `platform`, `gpu`, `npu`, `rdma` or `extensions`, `--json` prints JSON and
-`--output FILE` writes to a file. It also runs a few measurements:
+`--output FILE` writes to a file. On Linux it also lists the Gufo servers you
+are running, with their model, state and GPU memory, beside the memory the
+kernel reports as available. It runs a few measurements too:
 
 - `--fingerprint`: print the machine's fingerprint, the hardware and software
   versions that matter for results, with its SHA-256 ID.

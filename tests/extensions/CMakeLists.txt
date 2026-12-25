@@ -63,7 +63,7 @@ if(NOT GUFO_EXTENSION_FIXTURE)
     endif()
     add_test(NAME qwen4_35b_a3b_public_test COMMAND qwen4_35b_a3b_public_test)
     set_tests_properties(qwen4_35b_a3b_public_test PROPERTIES
-      LABELS "cpu;extensions;qwen4_35b_a3b")
+      LABELS "cpu;extensions;qwen4-35b-a3b")
   endif()
   # The experimental Flash-Next model headers over the in-tree extension.
   if(TARGET gufo_qwen38_flash_next_hip)
@@ -85,7 +85,7 @@ if(NOT GUFO_EXTENSION_FIXTURE)
       ENGINE_ENABLE_HIP=1)
     add_test(NAME qwen_flash_next_public_test COMMAND qwen_flash_next_public_test)
     set_tests_properties(qwen_flash_next_public_test PROPERTIES
-      LABELS "hip;extensions;qwen38_flash_next")
+      LABELS "hip;extensions;qwen38-flash-next;qwen38-flash-next-gpu")
   endif()
   if(Python3_EXECUTABLE)
     add_test(NAME extension_cli_provenance_test COMMAND ${Python3_EXECUTABLE}
@@ -127,14 +127,21 @@ if(NOT GUFO_EXTENSION_FIXTURE)
       message(FATAL_ERROR "${discovery_script}: register every case as `    def test_<name>(self):`")
     endif()
     list(TRANSFORM discovery_cases REPLACE "^    def test_([a-z0-9_]+)\\(self\\):.*$" "\\1")
+    # The cases start from one check of the compiler instead of one each.
+    set(discovery_compiler_check ${CMAKE_CURRENT_BINARY_DIR}/discovery-compiler-check)
+    add_test(NAME extension_discovery.compiler_check COMMAND ${Python3_EXECUTABLE}
+      ${discovery_script} --compiler-check ${discovery_compiler_check})
+    set_tests_properties(extension_discovery.compiler_check PROPERTIES LABELS "cpu;extensions" TIMEOUT 120
+      FIXTURES_SETUP extension_discovery_compiler_check
+      ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
     foreach(case IN LISTS discovery_cases)
       add_test(NAME extension_discovery.${case} COMMAND ${Python3_EXECUTABLE}
         ${discovery_script} DiscoveryTests.test_${case})
       # Nested projects configure and build; Windows needs the headroom.
       # They use the build's own compiler instead of whichever one CMake finds.
       set_tests_properties(extension_discovery.${case} PROPERTIES LABELS "cpu;extensions" TIMEOUT 300
-        SKIP_RETURN_CODE 77
-        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER};GUFO_PKG_CONFIG_EXECUTABLE=${PKG_CONFIG_EXECUTABLE}")
+        SKIP_RETURN_CODE 77 FIXTURES_REQUIRED extension_discovery_compiler_check
+        ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER};GUFO_DISCOVERY_COMPILER_CHECK=${discovery_compiler_check};GUFO_PKG_CONFIG_EXECUTABLE=${PKG_CONFIG_EXECUTABLE}")
     endforeach()
     add_test(NAME extension_api_policy_test COMMAND ${Python3_EXECUTABLE}
       ${PROJECT_SOURCE_DIR}/tests/tools/check_extension_api_test.py)
@@ -145,11 +152,9 @@ if(NOT GUFO_EXTENSION_FIXTURE)
       ${CMAKE_CURRENT_LIST_DIR}/metadata_test.py)
     set_tests_properties(extension_metadata_test PROPERTIES LABELS "cpu;extensions" PROCESSORS 2 COST 80 TIMEOUT 300
       ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
-    if(NOT WIN32)
-      add_test(NAME extension_schema_test COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_LIST_DIR}/metadata_test.py --schema)
-      set_tests_properties(extension_schema_test PROPERTIES LABELS "cpu;extensions" TIMEOUT 30)
-    endif()
+    add_test(NAME extension_schema_test COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_LIST_DIR}/metadata_test.py --schema)
+    set_tests_properties(extension_schema_test PROPERTIES LABELS "cpu;extensions" TIMEOUT 30)
   endif()
   return()
 endif()
@@ -184,7 +189,7 @@ set_tests_properties(ext_runtime_neutral_contracts_test PROPERTIES
   LABELS "cpu;extensions")
 
 # An image extension using a registered text model as its encoder sees only
-# this public contract; see tests/models/qwen/hip for the Qwen numerics.
+# this public contract; see src/models/qwen/tests/hip for the Qwen numerics.
 add_executable(ext_text_hidden_states_contract_test
   ext_text_hidden_states_contract_test.cpp)
 target_link_libraries(ext_text_hidden_states_contract_test PRIVATE
